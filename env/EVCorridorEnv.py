@@ -16,7 +16,7 @@ following corrections relative to the first draft implementation:
   2.  Charger power is enforced: the applied C-rate is capped at
       P_charger / Q_t.  By default every station is guaranteed to deliver the
       full 2C action range (`min_charger_c_rate=2.0`), so the cap never binds
-      and the observation stays the 10-dimensional vector of Eq. 12.  Set
+      and the observation keeps the charger power out of Eq. 6.  Set
       `min_charger_c_rate=None` to use the real CSV powers, in which case
       `include_charger_power=True` is strongly recommended so the agent can
       see the limit it is subject to.
@@ -55,6 +55,25 @@ following corrections relative to the first draft implementation:
       that break's required length, an explicit daily-rest flag) are still
       reported via `_info` even though they're redundant with the single
       observed value and are not part of the observation itself.
+ 15.  Calendar time is observed: the day of the year `phi` and the time of
+      day `psi` are part of the state (Eq. 6).  Both ambient temperature and
+      the local electricity price depend on the clock, so without them the
+      MDP is partially observed - the agent sees today's temperature and
+      price but cannot tell whether the next leg is driven at night, or
+      whether the mission runs into winter.  The observation now follows the
+      order of Eq. 6 exactly:
+
+          (S, Q, tau, delta, p, x_d, x_c, a_d, a_c, h, w, phi, psi)
+
+      which moves the pending-stop duration `delta` from the end of the
+      vector to position 4.  Configurations tuned against the previous
+      ordering are still valid (trees and MLPs both relearn the permutation),
+      but a *saved model* from before this change reads its inputs in the
+      old order and must be retrained.  Set `include_time_state=False` to
+      recover the 11-dimensional vector, and `cyclical_time=True` to encode
+      phi and psi as sine/cosine pairs instead (15 dimensions), which removes
+      the discontinuity at midnight and at the turn of the year for
+      approximators that cannot split on it.
 
 NOTES on calibration
 --------------------
@@ -144,6 +163,8 @@ class EVCorridorEnv(gym.Env):
         random_start: bool = False,
         # --- observation -------------------------------------------------------
         include_charger_power: bool = False,
+        include_time_state: bool = True,
+        cyclical_time: bool = False,
         min_charger_c_rate: float | None = 2.0,
         # --- weather -----------------------------------------------------------
         weather_cache: str | None = "corridor_temps.npy",
@@ -191,6 +212,8 @@ class EVCorridorEnv(gym.Env):
         self.persist_battery = bool(persist_battery)
         self.eol_capacity_fraction = float(eol_capacity_fraction)
         self.include_charger_power = bool(include_charger_power)
+        self.include_time_state = bool(include_time_state)
+        self.cyclical_time = bool(cyclical_time)
         # Reverse-curriculum aid for long corridors.  On a 17-leg route the agent
         # must pay a full daily rest around leg 8, which only pays off if the
         # remaining nine legs also succeed - so while the downstream policy is
@@ -224,8 +247,10 @@ class EVCorridorEnv(gym.Env):
         self._load_temperature_series()
 
         # ---- observation space ------------------------------------------------
-        obs_dim = 10 + (1 if self.include_eu_state else 0) + (
-            1 if self.include_charger_power else 0)
+        obs_dim = (10
+                   + (1 if self.include_eu_state else 0)
+                   + (self._n_time_features())
+                   + (1 if self.include_charger_power else 0))
         self.observation_space = spaces.Box(
             low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
         )
@@ -425,6 +450,46 @@ class EVCorridorEnv(gym.Env):
         diurnal = 3.0 * np.cos(2.0 * np.pi * (hour % 24.0 - 14.0) / 24.0)
         return float(seasonal + diurnal + self.np_random.normal(0.0, 1.5))
 
+    # ==================================================================== #
+    # Calendar
+    # ==================================================================== #
+
+    DAYS_PER_YEAR = 365.25
+
+    def _n_time_features(self) -> int:
+        if not self.include_time_state:
+            return 0
+        return 4 if self.cyclical_time else 2
+
+    def _day_of_year(self, hour: float) -> float:
+        """phi in Eq. 6: days elapsed in the current year, in [0, 365.25).
+
+        The clock starts on 1 January of the first weather year, so this is
+        the calendar day the mission is currently on.  The mean year length is
+        used, as in the synthetic temperature model, so phi drifts from the
+        true calendar by at most a day against the hourly Meteostat series.
+        """
+        return float((hour / 24.0) % self.DAYS_PER_YEAR)
+
+    def _time_of_day(self, hour: float) -> float:
+        """psi in Eq. 6: hours elapsed in the current day, in [0, 24)."""
+        return float(hour % 24.0)
+
+    def _time_features(self) -> list[float]:
+        """The calendar block of the observation, in the order of Eq. 6."""
+        if not self.include_time_state:
+            return []
+        phi = self._day_of_year(self.global_hour)
+        psi = self._time_of_day(self.global_hour)
+        if not self.cyclical_time:
+            return [phi, psi]
+        # Sine/cosine pairs remove the jump at midnight and at new year, which
+        # a single scalar forces any approximator to split around.
+        ang_y = 2.0 * np.pi * phi / self.DAYS_PER_YEAR
+        ang_d = 2.0 * np.pi * psi / 24.0
+        return [float(np.sin(ang_y)), float(np.cos(ang_y)),
+                float(np.sin(ang_d)), float(np.cos(ang_d))]
+
     def _local_price(self, node: int, hour: float) -> float:
         """Local electricity price: node-specific base with a diurnal profile."""
         diurnal = 1.0 + self.diurnal_price_amplitude * np.cos(
@@ -478,21 +543,23 @@ class EVCorridorEnv(gym.Env):
             float(self.jump_altitudes[node]) if node < len(self.jump_altitudes) else 0.0
         )
 
-        obs = [
-            self.S_t, self.Q_t, self._time_until_forced_stop(), self.p_t,
-            rem_dist, next_dist, rem_alt, next_alt,
-            self.h_t, self.w_t,
-        ]
+        # Eq. 6 order: (S, Q, tau, delta, p, x_d, x_c, a_d, a_c, h, w, phi, psi)
+        obs = [self.S_t, self.Q_t, self._time_until_forced_stop()]
         if self.include_eu_state:
-            # Without this the MDP is partially observed: the agent cannot tell
-            # how long the upcoming forced stop will be. A single duration
-            # already distinguishes a short break (0.5/0.75h) from the full
-            # 11h daily rest by magnitude alone - no separate flag needed, and
-            # `break_part_taken` (whether half a break is banked) is already
+            # delta.  Without it the MDP is partially observed: the agent
+            # cannot tell how long the upcoming forced stop will be. A single
+            # duration already distinguishes a short break (0.5/0.75h) from the
+            # full 11h daily rest by magnitude alone - no separate flag needed,
+            # and `break_part_taken` (whether half a break is banked) is already
             # baked into which of 0.5/0.75 this reports, so it isn't exposed
-            # separately either. Eq. 12 of the draft needs extending to match;
-            # set include_eu_state=False to recover the 10-dimensional vector.
+            # separately either.  Set include_eu_state=False to drop it.
             obs.append(self._pending_stop_duration())
+        obs += [self.p_t, rem_dist, next_dist, rem_alt, next_alt,
+                self.h_t, self.w_t]
+        # phi, psi: the clock drives both temperature and price, so without
+        # them the agent cannot tell a night leg from a day leg, or summer
+        # from winter.
+        obs += self._time_features()
         if self.include_charger_power:
             obs.append(float(self.charger_powers[node]))
         return np.asarray(obs, dtype=np.float32)
@@ -502,10 +569,20 @@ class EVCorridorEnv(gym.Env):
         total_km = float(self._suffix_dist[0])
         max_jump = float(self.jump_distances.max())
         alt_cum = np.concatenate([[0.0], np.cumsum(self.jump_altitudes)])
+        # Same order as `_get_obs` (Eq. 6).
         lo_list = [
             0.0,                                        # S_t
             self.eol_capacity_fraction * self.Q_nom,    # Q_t
             0.0,                                        # tau: hours until forced stop
+        ]
+        hi_list = [
+            1.0, self.Q_nom,
+            min(self.max_drive_before_break, self.max_daily_drive),
+        ]
+        if self.include_eu_state:                       # delta
+            lo_list.append(min(self.split_break_second, self.break_duration))
+            hi_list.append(max(self.daily_rest_hours, self.break_duration))
+        lo_list += [
             0.5 * self.c_e,                             # p_t
             0.0,                                        # x_d
             0.0,                                        # x_c
@@ -514,9 +591,7 @@ class EVCorridorEnv(gym.Env):
             -30.0,                                      # h_t
             self.tare_weight_t + self.load_weight_range_t[0],   # w_t
         ]
-        hi_list = [
-            1.0, self.Q_nom,
-            min(self.max_drive_before_break, self.max_daily_drive),
+        hi_list += [
             2.0 * self.c_e,
             total_km, max_jump,
             float(max(0.0, alt_cum.max())),
@@ -524,9 +599,13 @@ class EVCorridorEnv(gym.Env):
             30.0,
             self.tare_weight_t + self.load_weight_range_t[1],
         ]
-        if self.include_eu_state:
-            lo_list.append(min(self.split_break_second, self.break_duration))
-            hi_list.append(max(self.daily_rest_hours, self.break_duration))
+        if self.include_time_state:
+            if self.cyclical_time:                      # sin/cos of phi and psi
+                lo_list += [-1.0] * 4
+                hi_list += [1.0] * 4
+            else:
+                lo_list += [0.0, 0.0]                   # phi, psi
+                hi_list += [self.DAYS_PER_YEAR, 24.0]
         if self.include_charger_power:
             lo_list.append(0.0)
             hi_list.append(float(self.charger_powers.max()))
@@ -547,6 +626,8 @@ class EVCorridorEnv(gym.Env):
             "time_until_next_break_h": float(self._time_until_next_break()),
             "required_break_length_h": float(self._required_break()),
             "clock_h": float(self.global_hour),
+            "day_of_year": float(self._day_of_year(self.global_hour)),
+            "time_of_day_h": float(self._time_of_day(self.global_hour)),
             "load_t": float(self.load_t),
             "battery_replacements": int(self.battery_replacements),
         }
@@ -1023,11 +1104,11 @@ if __name__ == "__main__":
     obs, _ = env.reset(seed=0)
     total = 0.0
     for _ in range(env.num_nodes - 1):
-        # tau (obs[2]) counts DOWN to a forced stop; obs[10] (include_eu_state=
+        # tau (obs[2]) counts DOWN to a forced stop; obs[3] (include_eu_state=
         # True) is that stop's actual duration - 0.5/0.75h for a break, or the
         # full 11h for a daily rest, distinguishable by magnitude alone - so
         # this heuristic can size its voluntary stop correctly either way.
-        soc, tau, pending_duration = obs[0], obs[2], obs[10]
+        soc, tau, pending_duration = obs[0], obs[2], obs[3]
         stop = pending_duration if tau < 1.0 else (0.6 if soc < 0.55 else 0.0)
         obs, reward, terminated, truncated, info = env.step(np.array([stop, 0.8]))
         total += reward
