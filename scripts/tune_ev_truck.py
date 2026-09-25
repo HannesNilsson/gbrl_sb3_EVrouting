@@ -246,7 +246,7 @@ def evaluate(model, env, n_episodes):
 # Search spaces
 # --------------------------------------------------------------------------- #
 
-def sample_params(trial, algo, num_envs, device="cpu"):
+def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None):
     """Search space per agent, anchored on the existing per-agent shell scripts.
 
     Shared reasoning for ev_truck:
@@ -353,8 +353,25 @@ def sample_params(trial, algo, num_envs, device="cpu"):
         p["critic_lr"] = trial.suggest_float("critic_lr", 5e-3, 2e-1, log=True)
         p["xgb_eta"] = trial.suggest_float("xgb_eta", 2e-2, 3e-1, log=True)
         p["awr_target_ess"] = trial.suggest_float("awr_target_ess", 0.05, 0.5)
-        p["n_estimators"] = trial.suggest_categorical("n_estimators", [50, 100, 200])
-        p["max_depth"] = trial.suggest_int("max_depth", 4, 10)
+        # The v5 search selected K = 50 at depth 5, so the small end of the
+        # range is where TERL actually lives and 50 stays in.  400 is offered
+        # at the top because GBRL can answer the shared depth cap of 5 with an
+        # unbounded number of trees (thousands over a 1M-step run) while a
+        # bounded ensemble can only buy capacity with K.  Q3 charges TERL for
+        # that choice in model size and inference latency, so the search takes
+        # a larger ensemble only when the profit is worth it.
+        # A single-element choice list rather than a plain assignment: the
+        # value is then recorded in the trial's params, so the best file and
+        # the final runs replay the ensemble size that was actually used.
+        p["n_estimators"] = trial.suggest_categorical(
+            "n_estimators",
+            [int(n_estimators)] if n_estimators else [50, 100, 200, 400])
+        # Same depth range as the GBRL baselines (3-5), so no family is given
+        # trees the others cannot have.  Deeper trees would be natural for a
+        # bounded ensemble - depth is how a fixed K buys capacity - but a
+        # like-for-like comparison is worth more than that capacity, and GBRL
+        # cannot go past 5 on the CPU backend at all.
+        p["max_depth"] = trial.suggest_int("max_depth", 3, 5)
         p["awr_update_freq"] = trial.suggest_categorical(
             "awr_update_freq", [2000, 4000, 10000, 20000])
         p["awr_buffer_size"] = trial.suggest_categorical(
@@ -427,7 +444,12 @@ def _gbrl_space(trial, algo, p, device="cpu"):
     lr_decay_choices = [True, False] if str(device) == "cpu" else [False]
     p["gamma"] = trial.suggest_categorical("gamma", [0.99, 0.995, 0.999])
     p["normalize_advantage"] = True
-    p["max_depth"] = trial.suggest_int("max_depth", 3, 6)
+    # Depth is capped at 5, not 6: GBRL's CPU backend cannot even construct a
+    # greedy depth-6 ensemble (MemoryError: std::bad_alloc at GBRL_CPP(), with
+    # RAM free and at every n_bins), so a depth-6 configuration can be trained
+    # on the GPU but never run, timed or deployed on a CPU.  For a method aimed
+    # at resource-limited hardware that is not a configuration worth selecting.
+    p["max_depth"] = trial.suggest_int("max_depth", 3, 5)
     p["grow_policy"] = trial.suggest_categorical("grow_policy",
                                                  ["greedy", "oblivious"])
     p["log_std_init"] = trial.suggest_categorical("log_std_init",
@@ -756,7 +778,8 @@ _ANY_TRIAL_SUCCEEDED = False
 def run_trial(trial, args, registry):
     global _ANY_TRIAL_SUCCEEDED
     n_envs = env_count_for(args.algo, args.num_envs)
-    p = sample_params(trial, args.algo, n_envs, args.device)
+    p = sample_params(trial, args.algo, n_envs, args.device,
+                      n_estimators=args.n_estimators)
     # GBRL v2 searches num_envs itself; it is an env setting, not a kwarg.
     n_envs = env_count_for(args.algo, int(p.pop("num_envs", n_envs)))
     scores, profits, comps = [], [], []
@@ -911,6 +934,7 @@ def write_best(study, args):
         "score_std": best.user_attrs.get("score_std"),
         "n_seeds": args.n_seeds,
         "budget": args.budget,
+        "fixed_n_estimators": args.n_estimators,
         "num_envs": env_count_for(args.algo,
                                   int(best.params.get("num_envs", args.num_envs))),
         "env_kwargs": args.env_kwargs,
@@ -977,6 +1001,12 @@ def main():
     ap.add_argument("--budget", type=int, default=200_000)
     ap.add_argument("--n_stages", type=int, default=10,
                     help="evaluation points per trial (also pruning checkpoints)")
+    ap.add_argument("--n_estimators", type=int, default=None,
+                    help="TERL only: fix the ensemble size instead of "
+                         "searching it (e.g. --n_estimators 200).  The value "
+                         "is still recorded per trial, so the best file and "
+                         "the final runs replay it.  Changing this changes the "
+                         "search space, so use a fresh --storage / log_dir.")
     ap.add_argument("--drop_penalty", type=float, default=0.0,
                     help="penalise late-training decay: subtract this multiple "
                          "of (best evaluation - tail score) from each seed's "
@@ -1103,9 +1133,22 @@ def main():
             w.writerow(row)
         write_best(study_, args)
 
-    study.optimize(lambda t: run_trial(t, args, registry),
-                   n_trials=remaining, n_jobs=args.n_jobs,
-                   gc_after_trial=True, callbacks=[record])
+    try:
+        study.optimize(lambda t: run_trial(t, args, registry),
+                       n_trials=remaining, n_jobs=args.n_jobs,
+                       gc_after_trial=True, callbacks=[record])
+    except ValueError as exc:
+        if "dynamic value space" not in str(exc):
+            raise
+        # The stored study fixes each parameter's distribution, so a search
+        # space edited after the study was created cannot be resumed into it.
+        raise SystemExit(
+            f"the search space has changed since {storage or 'this study'} was "
+            f"created, so the stored trials are not compatible with it "
+            f"({exc}).\n"
+            f"Start a fresh study: delete the .db (and the best_*.json / CSV "
+            f"next to it) or point --storage at a new file, then resubmit. "
+            f"Trials already stored are not reusable across a space change.")
     report(study, args, csv_path)
 
 
