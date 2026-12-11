@@ -412,6 +412,9 @@ class FootballGymSB3(gymnasium.Env):
     def step(self, action):
         return self.env.step([action])
     
-check_env(env=FootballGymSB3(), warn=True)
+if __name__ == "__main__":
+    # Sanity check: python -m env.football  (not run on import: it builds a
+    # whole game engine every time train.py imports this module)
+    check_env(env=FootballGymSB3(), warn=True)
 
 

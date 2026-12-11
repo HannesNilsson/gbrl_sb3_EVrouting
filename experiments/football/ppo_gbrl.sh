@@ -87,5 +87,11 @@ if [ ! -z "$SEED" ]; then
     COMMAND+=" --seed=$SEED"
 fi
 
+# Extra flags from the pipeline (e.g. --total_n_steps for a smoke test); later flags win
+if [ -n "${GBRL_EXTRA_ARGS:-}" ]; then
+    COMMAND+=" $GBRL_EXTRA_ARGS"
+fi
+
 # Run the command
+echo "$COMMAND"
 eval $COMMAND
