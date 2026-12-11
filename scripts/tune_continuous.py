@@ -339,6 +339,11 @@ def main():
                     default=os.environ.get("GBRL_LOG_DIR", "tuning_cont"))
     ap.add_argument("--storage", type=str, default=None,
                     help="SQLite file; with it a killed search resumes")
+    ap.add_argument("--warm_start_db", type=str, default=None,
+                    help="SQLite file of an earlier search (e.g. the 200k one) "
+                         "whose best --warm_start_k completed trials are queued "
+                         "as this search's first trials")
+    ap.add_argument("--warm_start_k", type=int, default=5)
     args = ap.parse_args()
     if not 1 <= args.score_last <= args.n_stages:
         raise SystemExit("--score_last must be between 1 and --n_stages")
@@ -372,6 +377,23 @@ def main():
     done = len([t for t in study.trials
                 if t.state in (optuna.trial.TrialState.COMPLETE,
                                optuna.trial.TrialState.PRUNED)])
+    if args.warm_start_db and not study.trials:
+        # Only on a fresh study: on a resumed one the queued trials are
+        # already in the database (run or still waiting).
+        src = f"sqlite:///{args.warm_start_db}"
+        names = optuna.get_all_study_names(src)
+        if len(names) != 1:
+            raise SystemExit(f"{args.warm_start_db} holds {len(names)} studies")
+        old = optuna.load_study(study_name=names[0], storage=src)
+        ranked = sorted((t for t in old.trials
+                         if t.state == optuna.trial.TrialState.COMPLETE
+                         and t.value is not None and np.isfinite(t.value)),
+                        key=lambda t: -t.value)[:args.warm_start_k]
+        for t in ranked:
+            study.enqueue_trial(t.params, user_attrs={"warm_start_from": t.number},
+                                skip_if_exists=True)
+        print(f"queued {len(ranked)} warm-start trial(s) from {args.warm_start_db}: "
+              f"{[t.number for t in ranked]}", flush=True)
     remaining = max(0, args.n_trials - done)
     print(f"{args.algo} on {args.env}: budget {args.budget} x {args.n_seeds} seeds, "
           f"{done} trial(s) done, {remaining} to go, device {args.device}",
