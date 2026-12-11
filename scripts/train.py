@@ -132,7 +132,15 @@ if __name__ == '__main__':
         
         if args.evaluate:
             eval_env = make_vec_env(EVCorridorEnv, n_envs=1, env_kwargs=args.env_kwargs, vec_env_cls=DummyVecEnv)
-            
+
+    elif args.env_type == 'sustaingym':
+        # env_name is a label only (evcharging); site/period go in env_kwargs.
+        from env.sustaingym_ev import EVChargingSB3
+        env_kwargs = args.env_kwargs or {}
+        env = make_vec_env(EVChargingSB3, n_envs=args.num_envs, seed=args.seed, env_kwargs=env_kwargs)
+        if args.evaluate:
+            eval_env = make_vec_env(EVChargingSB3, n_envs=1, env_kwargs=env_kwargs)
+
     else:
         print("Invalid env_type!")
         

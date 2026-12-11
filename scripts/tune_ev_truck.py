@@ -246,7 +246,8 @@ def evaluate(model, env, n_episodes):
 # Search spaces
 # --------------------------------------------------------------------------- #
 
-def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None):
+def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
+                  nu_rule=None, obs_dependent_std=None):
     """Search space per agent, anchored on the existing per-agent shell scripts.
 
     Shared reasoning for ev_truck:
@@ -372,6 +373,21 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None):
         # like-for-like comparison is worth more than that capacity, and GBRL
         # cannot go past 5 on the CPU backend at all.
         p["max_depth"] = trial.suggest_int("max_depth", 3, 5)
+        # nu scales the summed per-tree variances into the policy variance,
+        # sigma^2 = nu^2 * sum_i v_i.  "sqrt" is the default 1/sqrt(K), which
+        # keeps sigma^2 at the scale of one tree's residual spread; "inv" is
+        # 1/K, which divides it by a further K and makes the policy far more
+        # deterministic; "search" lets the trial choose between them.
+        # Recorded as a trial parameter (a one-element choice list when it is
+        # not being searched) so that the best file carries it and the final
+        # runs replay the same nu, exactly as with n_estimators.
+        choices = (["sqrt", "inv"] if nu_rule == "search"
+                   else [str(nu_rule or "sqrt")])
+        rule = trial.suggest_categorical("nu_rule", choices)
+        if rule == "inv":
+            p["exploration_factor"] = 1.0 / p["n_estimators"]
+        elif rule != "sqrt":
+            p["exploration_factor"] = float(rule)
         p["awr_update_freq"] = trial.suggest_categorical(
             "awr_update_freq", [2000, 4000, 10000, 20000])
         p["awr_buffer_size"] = trial.suggest_categorical(
@@ -382,8 +398,25 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None):
         p["var_update"] = trial.suggest_categorical("var_update", ["log", "additive"])
         p["carry_variance"] = trial.suggest_categorical("carry_variance", [True, False])
         p["var_mode"] = trial.suggest_categorical("var_mode", ["residual", "uncertainty"])
+        # Per-leaf variance (True) is TERL's own exploration mechanism:
+        # sigma^2(s) = nu^2 sum_i v_i, read off the leaves the state lands in.
+        # False replaces it with one global sigma per action dimension, learnt as
+        # a free parameter.  The v6 search offered both and settled on False for
+        # both agents, but it only ever drew True inside TPE's random start-up
+        # phase - four completed trials each - so every later refinement went to
+        # False and the comparison is confounded.  Fixing this to True searches
+        # the per-leaf branch on its own terms; as with n_estimators and nu_rule
+        # the value is still suggested, so the best file carries it and the final
+        # runs replay it.
+        if obs_dependent_std is None:
+            choices = [True, False]
+        elif isinstance(obs_dependent_std, str):
+            # The flag arrives as a string, and bool("false") is True.
+            choices = [obs_dependent_std.strip().lower() in ("true", "1", "yes")]
+        else:
+            choices = [bool(obs_dependent_std)]
         p["obs_dependent_std"] = trial.suggest_categorical(
-            "obs_dependent_std", [True, False])
+            "obs_dependent_std", choices)
     else:
         raise ValueError(f"no search space for {algo}")
     return p
@@ -750,6 +783,29 @@ def attach_logger(model, log_dir, algo, trial_number, seed, verbose, params=None
     return run_dir
 
 
+def score_from_history(history, args):
+    """The trial's score, computed on however much history exists.
+
+    Called twice: once at the end, on the full history, to give the trial its
+    value, and once per checkpoint to tell the pruner what this trial is on
+    course for.  Keeping it in one place means the pruner cannot end up judging
+    a different quantity from the one the search optimises.
+
+    Score = mean over the last `score_last` evaluations, not the last one alone,
+    so a configuration that peaks mid-run and then drifts is penalised for the
+    drift rather than selected on a lucky final point.  `drop_penalty` adds an
+    explicit charge for the gap between the run's best evaluation and where it
+    ended up, since a slow enough slide still flatters the tail mean.
+    """
+    hist = np.asarray(history, dtype=float)
+    tail = hist[-args.score_last:]
+    score = float(tail[:, 0].mean())
+    if args.drop_penalty > 0.0:
+        peak = float(hist[:, 0].max())
+        score -= args.drop_penalty * max(0.0, peak - score)
+    return score
+
+
 def train_staged(model, total_steps, n_stages, on_stage):
     """Train in chunks, calling on_stage after each, for pruning.
 
@@ -779,7 +835,9 @@ def run_trial(trial, args, registry):
     global _ANY_TRIAL_SUCCEEDED
     n_envs = env_count_for(args.algo, args.num_envs)
     p = sample_params(trial, args.algo, n_envs, args.device,
-                      n_estimators=args.n_estimators)
+                      n_estimators=args.n_estimators,
+                      nu_rule=args.nu_rule,
+                      obs_dependent_std=args.obs_dependent_std)
     # GBRL v2 searches num_envs itself; it is an env setting, not a kwarg.
     n_envs = env_count_for(args.algo, int(p.pop("num_envs", n_envs)))
     scores, profits, comps = [], [], []
@@ -813,7 +871,8 @@ def run_trial(trial, args, registry):
                     m.logger.record("tune/trial", trial.number)
                     m.logger.dump(step=step)
                 if si == 0:                       # prune on the first seed only
-                    trial.report(y["return"], step)
+                    trial.report(y["return"] if args.prune_metric == "raw"
+                                 else score_from_history(history, args), step)
                     if trial.should_prune():
                         raise optuna.TrialPruned()
                 return True
@@ -824,14 +883,7 @@ def run_trial(trial, args, registry):
             # penalised for the drift; with only the final point it could be
             # selected on a lucky last evaluation.
             tail = np.asarray(history[-args.score_last:], dtype=float)
-            seed_score = float(tail[:, 0].mean())
-            # Optional explicit penalty for late-training decay: the gap
-            # between the best evaluation of the run and where it ended up.
-            # The tail mean alone still rewards a configuration that peaks
-            # high and then slides, as long as the slide is slow.
-            if args.drop_penalty > 0.0:
-                peak = float(np.asarray(history, dtype=float)[:, 0].max())
-                seed_score -= args.drop_penalty * max(0.0, peak - seed_score)
+            seed_score = score_from_history(history, args)
             scores.append(seed_score)
             profits.append(float(tail[:, 1].mean()))
             comps.append(float(tail[:, 2].mean()))
@@ -935,6 +987,8 @@ def write_best(study, args):
         "n_seeds": args.n_seeds,
         "budget": args.budget,
         "fixed_n_estimators": args.n_estimators,
+        "nu_rule": args.nu_rule,
+        "fixed_obs_dependent_std": args.obs_dependent_std,
         "num_envs": env_count_for(args.algo,
                                   int(best.params.get("num_envs", args.num_envs))),
         "env_kwargs": args.env_kwargs,
@@ -1001,12 +1055,45 @@ def main():
     ap.add_argument("--budget", type=int, default=200_000)
     ap.add_argument("--n_stages", type=int, default=10,
                     help="evaluation points per trial (also pruning checkpoints)")
+    ap.add_argument("--nu_rule", type=str, default=None,
+                    help="TERL only: how to set the variance factor nu in "
+                         "sigma^2 = nu^2 sum_i v_i.  'sqrt' (default) uses "
+                         "1/sqrt(K); 'inv' uses 1/K, which shrinks the policy "
+                         "variance by a further factor K; 'search' lets each "
+                         "trial choose; a number sets nu directly.  Changing "
+                         "this changes the search space, so use a fresh "
+                         "--storage / log_dir.")
     ap.add_argument("--n_estimators", type=int, default=None,
                     help="TERL only: fix the ensemble size instead of "
                          "searching it (e.g. --n_estimators 200).  The value "
                          "is still recorded per trial, so the best file and "
                          "the final runs replay it.  Changing this changes the "
                          "search space, so use a fresh --storage / log_dir.")
+    ap.add_argument("--obs_dependent_std", type=str, default=None,
+                    choices=["true", "false"],
+                    help="TERL only: fix the exploration mechanism instead of "
+                         "searching it.  'true' keeps TERL's per-leaf variance "
+                         "sigma^2 = nu^2 sum_i v_i; 'false' uses one global "
+                         "sigma per action dimension.  Omit to search both.  "
+                         "Changing this changes the search space, so use a "
+                         "fresh --storage / log_dir.")
+    ap.add_argument("--prune_warmup_frac", type=float, default=0.4,
+                    help="no trial is pruned before this fraction of the "
+                         "budget has been trained (default 0.4).  0 restores "
+                         "the old behaviour of pruning from the first "
+                         "checkpoint, which kills late bloomers.")
+    ap.add_argument("--prune_startup_trials", type=int, default=5,
+                    help="trials that must finish before pruning starts at all")
+    ap.add_argument("--prune_metric", default="raw",
+                    choices=["raw", "objective"],
+                    help="what to report to the pruner: 'raw' is the current "
+                         "evaluation's return; 'objective' is the score the "
+                         "trial will actually be judged by, computed on the "
+                         "history so far (tail mean, minus the drop penalty).  "
+                         "'objective' compares like with like but changes the "
+                         "stored intermediate values, so it needs a FRESH "
+                         "study - a resumed one would median new values "
+                         "against old ones of a different quantity.")
     ap.add_argument("--drop_penalty", type=float, default=0.0,
                     help="penalise late-training decay: subtract this multiple "
                          "of (best evaluation - tail score) from each seed's "
@@ -1091,7 +1178,17 @@ def main():
         storage=storage, load_if_exists=storage is not None,
         sampler=TPESampler(seed=args.seed,
                            n_startup_trials=max(5, args.n_trials // 5)),
-        pruner=MedianPruner(n_startup_trials=5, n_warmup_steps=1),
+        # n_warmup_steps is in the units trial.report() is called with, and
+        # train_staged reports the cumulative ENVIRONMENT STEP count, not the
+        # stage index.  A value of 1 therefore meant no warmup at all: every
+        # trial became eligible for pruning at its first checkpoint, one tenth
+        # of the way through training.  That systematically kills configurations
+        # that start slowly and rise - which, with --drop_penalty, is exactly
+        # the class the objective is meant to favour.  Express the warmup as a
+        # fraction of the budget instead.
+        pruner=MedianPruner(
+            n_startup_trials=args.prune_startup_trials,
+            n_warmup_steps=int(args.prune_warmup_frac * args.budget)),
     )
     # Trials already in the storage count towards --n_trials, so resubmitting
     # the same job continues the search instead of restarting it.  RUNNING

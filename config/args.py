@@ -153,7 +153,8 @@ def parse_args():
     parser = argparse.ArgumentParser()
     # mandatory arguments
     parser.add_argument('--env_type', type=str, choices=['atari', 'minigrid', 'gym', 'mujoco',
-                                                         'football', 'equation', 'ev_truck'])
+                                                         'football', 'equation', 'ev_truck',
+                                                         'sustaingym'])
     parser.add_argument('--algo_type', type=str, choices=['ppo_nn', 'ppo_gbrl', 'a2c_gbrl', 'sac_gbrl',
                                                           'awr_gbrl', 'dqn_gbrl', 'a2c_nn', 'awr_nn', 'dqn_nn', 
                                                           'ppo_xgb', 'awr_xgb', 'hybrid_gbrl', 'hybrid_xgb',
