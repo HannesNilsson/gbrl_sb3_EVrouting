@@ -84,6 +84,71 @@ def get_leafs(tree: dict) -> dict:
     return leafs
 
 
+def _f32(v) -> float:
+    """The float32 value XGBoost holds, as a Python float."""
+    return float(np.float32(v))
+
+
+def booster_trees(booster) -> list[dict]:
+    """Every tree of `booster` as a nested dict in the `get_dump(json)` layout.
+
+    Why not `get_dump`: XGBoost (checked on 3.2) abbreviates any vector leaf
+    longer than 3 values as `[a, b, ..., z]` in the text dump, which is invalid
+    JSON and would lose the values anyway, so a `multi_output_tree` actor with
+    action_dim > 3 cannot be read back from it.  The full model JSON
+    (`save_raw("json")`) keeps every value, at float32 precision rather than
+    the dump's printed digits.
+
+    Node layout matches the dump: nodeid, split ("f<k>"), split_condition,
+    yes (left, taken when x < split_condition), no, missing, children; leaves
+    carry "leaf", a float for scalar trees or a list for vector leaves.
+    Values are the stored leaf weights, already scaled by eta, without
+    base_score - the same numbers the dump prints.
+
+    Every number is rounded back to float32.  XGBoost stores and compares in
+    float32, and the JSON holds the shortest decimal that round-trips to that
+    float32; read straight into a Python float it becomes a slightly different
+    float64, so an observation lying exactly on a threshold - common, because
+    `hist` puts thresholds on data values - would take the other branch.
+    """
+    model = json.loads(bytes(booster.save_raw("json")))
+    trees = model["learner"]["gradient_booster"]["model"]["trees"]
+    out = []
+    for t in trees:
+        left, right = t["left_children"], t["right_children"]
+        split_idx, split_cond = t["split_indices"], t["split_conditions"]
+        default_left, base_w = t["default_left"], t["base_weights"]
+        k = int(t["tree_param"].get("size_leaf_vector", "1") or 1)
+
+        def leaf_value(nid):
+            if k > 1:
+                return [_f32(v) for v in base_w[nid * k:(nid + 1) * k]]
+            # Scalar trees keep the leaf weight in split_conditions.
+            return _f32(split_cond[nid])
+
+        nodes = {}
+        stack = [0]
+        while stack:
+            nid = stack.pop()
+            if left[nid] == -1:
+                nodes[nid] = {"nodeid": nid, "leaf": leaf_value(nid)}
+                continue
+            yes, no = int(left[nid]), int(right[nid])
+            nodes[nid] = {
+                "nodeid": nid,
+                "split": f"f{int(split_idx[nid])}",
+                "split_condition": _f32(split_cond[nid]),
+                "yes": yes, "no": no,
+                "missing": yes if int(default_left[nid]) else no,
+            }
+            stack.extend((yes, no))
+        for node in nodes.values():
+            if "yes" in node:
+                node["children"] = [nodes[node["yes"]], nodes[node["no"]]]
+        out.append(nodes[0])
+    return out
+
+
 _FEAT_RE = re.compile(r"^f(\d+)$")
 
 
@@ -103,11 +168,10 @@ def compile_flat_trees(booster, n_trees):
     splits in numpy removes it, and removes the XGBoost dependency from the
     deployed policy altogether - which is the setting the method is aimed at.
     """
-    dump = booster.get_dump(with_stats=False, dump_format="json")
-    if len(dump) != n_trees:
-        raise RuntimeError(f"booster dumped {len(dump)} trees, expected {n_trees}")
+    trees = booster_trees(booster)
+    if len(trees) != n_trees:
+        raise RuntimeError(f"booster has {len(trees)} trees, expected {n_trees}")
 
-    trees = [json.loads(t) for t in dump]
     n_nodes = 0
     for t in trees:
         stack = [t]
@@ -172,7 +236,10 @@ def flat_leaf_ids(flat, X):
     """
     feat, thr, child = flat["feat"], flat["thr"], flat["child"]
     offsets, depth = flat["offsets"], flat["depth"]
-    X = np.atleast_2d(np.asarray(X, dtype=np.float64))
+    # Through float32 first: a DMatrix stores features as float32, so that is
+    # the value XGBoost compares.  Exact for float32 observations; for float64
+    # ones (MuJoCo) it reproduces XGBoost's rounding at a threshold.
+    X = np.atleast_2d(np.asarray(X, dtype=np.float32)).astype(np.float64)
     finite = not np.isnan(X).any()
 
     if X.shape[0] == 1:
@@ -670,13 +737,12 @@ class XGBoostTreeEngine:
         self._predict_nthread_state = None
         self._flat_actor = self._flat_critic = None
 
-        # ---- parse dumps and size the dense arrays ---------------------------
-        # multi_output_tree dumps do not support with_stats; we compute our own
-        # counts and variances from the data anyway.
-        actor_dumps = [
-            m.get_dump(with_stats=False, dump_format="json") for m in self.actor_models
-        ]
-        for k, dump in enumerate(actor_dumps):
+        # ---- read the trees and size the dense arrays -------------------------
+        # From the full model JSON, not get_dump: the text dump abbreviates vector
+        # leaves longer than 3 (see booster_trees).  Counts and variances are
+        # computed from the data, so no stats are needed from XGBoost.
+        actor_trees = [booster_trees(m) for m in self.actor_models]
+        for k, dump in enumerate(actor_trees):
             if len(dump) != n_est:
                 raise RuntimeError(
                     f"actor booster {k} produced {len(dump)} trees, expected "
@@ -684,17 +750,17 @@ class XGBoostTreeEngine:
                     "means multi_strategy='multi_output_tree' was not applied "
                     "and XGBoost fell back to one output per tree."
                 )
-        actor_leaves = [[get_leafs(json.loads(t)) for t in d] for d in actor_dumps]
+        actor_leaves = [[get_leafs(t) for t in d] for d in actor_trees]
         max_lid = max(
             (max(t) for leaves in actor_leaves for t in leaves if t), default=0
         )
 
-        dump_c = self.critic_model.get_dump(with_stats=False, dump_format="json")
+        dump_c = booster_trees(self.critic_model)
         if len(dump_c) != n_est:
             raise RuntimeError(
                 f"critic produced {len(dump_c)} trees, expected {n_est}."
             )
-        critic_leaves = [get_leafs(json.loads(t)) for t in dump_c]
+        critic_leaves = [get_leafs(t) for t in dump_c]
         max_lid = max(max_lid, max((max(t) for t in critic_leaves if t), default=0))
 
         L = int(max_lid) + 1
