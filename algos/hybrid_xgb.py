@@ -52,28 +52,12 @@ Fixes relative to the first draft implementation
      `train/clip_fraction`, `train/approx_kl`, `train/explained_variance`.
 14.  Variance bounds and the global log-std are per action dimension.  A single
      scalar scale is wrong when T_charging spans [0, 11] and C_target [0, 2].
-15.  Leaf-update weights for the actor's mean table, the critic's value
-     table, and (in the "additive" var_update path) the actor's variance
-     table, default to proportional to each tree's own current leaf
-     magnitude - not inversely proportional. A fixed-size gradient step has
-     the largest effect on the final prediction wherever a tree already
-     contributes most to it (mu, V, and sigma^2 are all plain sums over K
-     trees), so the step budget is concentrated there rather than on
-     low-magnitude trees. Every weight set still sums to 1 (so the
-     *aggregate* output moves by exactly the intended amount, independent of
-     K), and each is computed from its own table's leaf values -
-     mean-magnitude for mu, variance-magnitude for sigma^2, value-magnitude
-     for V - not borrowed from another table. `invert_tree_weights=True`
-     reverts all three to the original inverse-magnitude scheme, for
-     ablating the two against each other. The default "log" var_update path
-     needs no such weighting at all regardless of this setting: scaling
-     every leaf by the same multiplicative factor scales the leaf-variance
-     sum by exactly that factor regardless of the per-tree distribution.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 import pickle
 import warnings
@@ -98,6 +82,121 @@ def get_leafs(tree: dict) -> dict:
         else:
             leafs[node["nodeid"]] = node
     return leafs
+
+
+_FEAT_RE = re.compile(r"^f(\d+)$")
+
+
+def compile_flat_trees(booster, n_trees):
+    """Flatten a booster's split structure into arrays, for numpy traversal.
+
+    Returned arrays are indexed [tree, nodeid], so a traversal ends on exactly
+    the node id that `Booster.predict(pred_leaf=True)` would report, which is
+    also the index TERL's refit leaf tables use.  Nothing about the leaf *values*
+    is stored here: they live in actor_leaf_means / critic_leaf_means and are
+    rewritten by every micro update, so this structure only becomes stale when
+    the ensemble is rebuilt.
+
+    Why bother: asking XGBoost for one row's leaves means building a DMatrix and
+    entering the library's prediction path, and on a 200-tree ensemble of depth 5
+    that machinery costs about twenty times the tree walk itself.  Walking the
+    splits in numpy removes it, and removes the XGBoost dependency from the
+    deployed policy altogether - which is the setting the method is aimed at.
+    """
+    dump = booster.get_dump(with_stats=False, dump_format="json")
+    if len(dump) != n_trees:
+        raise RuntimeError(f"booster dumped {len(dump)} trees, expected {n_trees}")
+
+    trees = [json.loads(t) for t in dump]
+    n_nodes = 0
+    for t in trees:
+        stack = [t]
+        while stack:
+            node = stack.pop()
+            n_nodes = max(n_nodes, int(node["nodeid"]) + 1)
+            stack.extend(node.get("children") or [])
+
+    # Everything is stored flat, indexed by tree * n_nodes + nodeid, and the
+    # child arrays hold those same absolute indices.  A traversal step is then a
+    # gather rather than a two-dimensional fancy index, and no offset has to be
+    # re-added per level.  On a single observation the walk is a handful of numpy
+    # calls on (n_trees,) arrays, and numpy's per-call overhead - not the
+    # arithmetic - is what sets the cost, so the count of calls is what matters.
+    size = n_trees * n_nodes
+    feat = np.zeros(size, dtype=np.int64)
+    thr = np.full(size, -np.inf, dtype=np.float64)
+    dleft = np.zeros(size, dtype=bool)
+    # child[2j] is the "yes" branch of node j, child[2j+1] the "no" branch.
+    child = np.zeros(2 * size, dtype=np.int64)
+
+    depth = 0
+    for i, root in enumerate(trees):
+        off = i * n_nodes
+        stack = [(root, 0)]
+        while stack:
+            node, d = stack.pop()
+            nid = int(node["nodeid"])
+            j = off + nid
+            children = node.get("children")
+            if not children:
+                # A leaf keeps feature 0 and threshold -inf, so no comparison can
+                # move it: both branches point back at itself.  That removes the
+                # "have I arrived?" mask from every level of the walk.
+                child[2 * j] = child[2 * j + 1] = j
+                depth = max(depth, d)
+                continue
+            m = _FEAT_RE.match(str(node["split"]))
+            if not m:
+                raise RuntimeError(
+                    f"tree {i} node {nid} splits on {node['split']!r}, which is "
+                    "not a positional feature name; flat traversal assumes the "
+                    "DMatrix was built from a plain array (f0, f1, ...).")
+            feat[j] = int(m.group(1))
+            thr[j] = float(node["split_condition"])
+            yes, no = int(node["yes"]), int(node["no"])
+            child[2 * j], child[2 * j + 1] = off + yes, off + no
+            dleft[j] = int(node.get("missing", yes)) == yes
+            for c in children:
+                stack.append((c, d + 1))
+
+    return dict(feat=feat, thr=thr, child=child, default_left=dleft,
+                offsets=np.arange(n_trees, dtype=np.int64) * n_nodes,
+                depth=int(depth), n_trees=int(n_trees), n_nodes=int(n_nodes))
+
+
+def flat_leaf_ids(flat, X):
+    """(N, n_trees) leaf node ids, identical to `predict(pred_leaf=True)`.
+
+    One vectorised step per level of the trees, with all trees walked in
+    parallel, so the number of numpy calls depends on the depth and not on K.
+    """
+    feat, thr, child = flat["feat"], flat["thr"], flat["child"]
+    offsets, depth = flat["offsets"], flat["depth"]
+    X = np.atleast_2d(np.asarray(X, dtype=np.float64))
+    finite = not np.isnan(X).any()
+
+    if X.shape[0] == 1:
+        x = X[0]
+        node = offsets.copy()
+        for _ in range(depth):
+            v = x[feat[node]]
+            t = thr[node]
+            # True selects the "no" branch.  NaN compares False everywhere, so
+            # with finite inputs this single comparison is the whole decision.
+            go_no = v >= t if finite else ~np.where(np.isnan(v), flat[
+                "default_left"][node], v < t)
+            node = child[(node << 1) + go_no]
+        return (node - offsets)[None, :]
+
+    node = offsets[None, :] + np.zeros((X.shape[0], 1), dtype=np.int64)
+    for _ in range(depth):
+        f = feat[node]
+        v = np.take_along_axis(X, f, axis=1)
+        t = thr[node]
+        go_no = (v >= t if finite
+                 else ~np.where(np.isnan(v), flat["default_left"][node], v < t))
+        node = child[(node << 1) + go_no]
+    return node - offsets[None, :]
 
 
 def _native_leaf_array(leaves_per_tree, n_trees, max_lid):
@@ -245,30 +344,20 @@ def _target_ess_beta(adv, target_ess, clip, lo=0.05, hi=50.0, iters=40):
     return 0.5 * (lo + hi)
 
 
-def _magnitude_weights(leaf_means, counts, invert):
-    """Per-tree weights derived from mean |leaf value| within populated leaves,
-    summing to 1 (so the *aggregate* mu/sigma^2 moves by exactly lr * grad,
-    independent of K - see the callers).
+def _inverse_magnitude_weights(leaf_means, counts):
+    """Per-tree weights inversely proportional to mean |leaf value|.
 
-    invert=False (proportional): a tree's share of the step budget scales
-    with how much it currently contributes to the ensemble output, since a
-    fixed-size change there has the largest effect on the final prediction.
-    Used for the actor's mean and (additive-mode) variance tables.
-
-    invert=True: the inverse - concentrates the budget on low-magnitude
-    trees instead. Used for the critic, unchanged from the original design.
+    Early boosting rounds carry the bulk of the signal and have large leaf
+    values; later rounds fit small residuals.  Normalising by magnitude puts
+    every tree on the same scale.  Weights sum to 1, so the total change in the
+    ensemble output equals lr * grad.
     """
     mask = counts > 0
     num = np.abs(leaf_means * mask).sum(axis=1)
     den = np.maximum(mask.sum(axis=1), 1)
     mean_abs = num / den
-    raw = 1.0 / (mean_abs + 1e-8) if invert else mean_abs
-    total = raw.sum()
-    if total <= 1e-12:
-        # No signal yet (e.g. every tree still at base_score) - fall back to
-        # an even split rather than dividing by ~0.
-        return np.full_like(raw, 1.0 / len(raw))
-    return (raw / total).astype(np.float64)
+    raw = 1.0 / (mean_abs + 1e-8)
+    return (raw / raw.sum()).astype(np.float64)
 
 
 # --------------------------------------------------------------------------- #
@@ -331,7 +420,9 @@ class XGBoostTreeEngine:
         grad_clip: float = 10.0,
         shared_tree_structure: bool = True,
         verify_reconstruction: bool = True,
-        invert_tree_weights: bool = False,
+        inference_nthread: int = 1,
+        small_batch_rows: int = 64,
+        fast_inference: bool = True,
     ):
         self.action_dim = int(action_dim)
         self.n_estimators = int(n_estimators)
@@ -442,13 +533,6 @@ class XGBoostTreeEngine:
         if var_update not in ("additive", "log"):
             raise ValueError(f"unknown var_update {var_update!r}")
         self.var_update = var_update
-        # How the leaf-update step is distributed across the K trees of mu,
-        # V, and (additive-mode) sigma^2 - all plain sums over trees. Default
-        # (False) weights proportionally to each tree's own current leaf
-        # magnitude, since a fixed-size step has the largest effect on the
-        # final prediction wherever a tree already contributes most to it -
-        # see Fix 15. True reverts to the original inverse-magnitude scheme.
-        self.invert_tree_weights = bool(invert_tree_weights)
         self.var_lr = float(self.ppo_lr if var_lr is None else var_lr)
         self.awr_weight_clip = float(awr_weight_clip)
         self.awr_target_ess = awr_target_ess
@@ -456,6 +540,12 @@ class XGBoostTreeEngine:
         self.grad_clip = float(grad_clip)
         self.shared_tree_structure = bool(shared_tree_structure)
         self.verify_reconstruction = bool(verify_reconstruction)
+        self.inference_nthread = int(inference_nthread)
+        self.small_batch_rows = int(small_batch_rows)
+        self._predict_nthread_state = None
+        self.fast_inference = bool(fast_inference)
+        self._flat_actor = None       # compiled split structure, per booster
+        self._flat_critic = None
 
         if self.shared_tree_structure:
             major = int(str(xgb.__version__).split(".")[0])
@@ -489,7 +579,6 @@ class XGBoostTreeEngine:
         self.actor_leaf_means = None    # (D, n_est, L)
         self.actor_leaf_vars = None     # (D, n_est, L)
         self.actor_tree_weights = None  # (D, n_est)
-        self.actor_var_tree_weights = None  # (D, n_est) - only used by var_update="additive"
         self.critic_leaf_means = None   # (n_est, L)
         self.critic_tree_weights = None # (n_est,)
         self._n_leaf_slots = 0
@@ -504,11 +593,13 @@ class XGBoostTreeEngine:
     # ------------------------------------------------------------------ #
 
     @staticmethod
-    def _dmatrix(X, label=None, weight=None):
+    def _dmatrix(X, label=None, weight=None, nthread=None):
         X = np.asarray(X, dtype=np.float32)
         if X.ndim == 1:
             X = X.reshape(-1, 1)
-        return xgb.DMatrix(X, label=label, weight=weight)
+        if nthread is None:
+            return xgb.DMatrix(X, label=label, weight=weight)
+        return xgb.DMatrix(X, label=label, weight=weight, nthread=int(nthread))
 
     # ------------------------------------------------------------------ #
     # Macro update (AWR)
@@ -545,7 +636,7 @@ class XGBoostTreeEngine:
         # Snapshot sigma^2(s) under the OLD partition before it is replaced.
         prev_var = None
         if self.carry_variance and self.actor_models is not None:
-            prev_ids, _ = self._leaf_ids(states)
+            prev_ids, _ = self._leaf_ids(states, need_critic=False)
             prev_var = self._forward(prev_ids)[1]          # (N, D)
 
         # ---- critic: unweighted regression onto the returns ------------------
@@ -573,6 +664,11 @@ class XGBoostTreeEngine:
                 )
                 for d in range(self.action_dim)
             ]
+        # Fresh boosters carry XGBoost's own thread default, so forget what the
+        # previous ones were set to, and the compiled split structure now
+        # describes trees that no longer exist.
+        self._predict_nthread_state = None
+        self._flat_actor = self._flat_critic = None
 
         # ---- parse dumps and size the dense arrays ---------------------------
         # multi_output_tree dumps do not support with_stats; we compute our own
@@ -634,7 +730,6 @@ class XGBoostTreeEngine:
             np.ones((self.action_dim, n_est, L)) * self.var_min[:, None, None]
         )
         self.actor_tree_weights = np.zeros((self.action_dim, n_est))
-        self.actor_var_tree_weights = np.zeros((self.action_dim, n_est))
 
         if self.verify_reconstruction:
             ref = np.asarray(
@@ -696,16 +791,7 @@ class XGBoostTreeEngine:
             self.actor_leaf_vars[d] = np.where(
                 cnt > 1, np.maximum(leaf_var, self.var_min[d]), self.var_min[d]
             )
-            self.actor_tree_weights[d] = _magnitude_weights(
-                native[d], cnt, invert=self.invert_tree_weights
-            )
-            # Same construction as actor_tree_weights, but from this tree's own
-            # variance leaves rather than the mean leaves - see Fix 15/16.  Used
-            # only by the "additive" var_update path; the default "log" path
-            # doesn't need any per-tree weighting (see train_micro).
-            self.actor_var_tree_weights[d] = _magnitude_weights(
-                self.actor_leaf_vars[d], cnt, invert=self.invert_tree_weights
-            )
+            self.actor_tree_weights[d] = _inverse_magnitude_weights(native[d], cnt)
 
         # ---- critic leaf means / tree weights --------------------------------
         native_c = _native_leaf_array(critic_leaves, n_est, max_lid)
@@ -724,9 +810,7 @@ class XGBoostTreeEngine:
                 )
         cnt_c, _, _ = _leaf_stats(leaf_ids_c, returns - pred_c, n_est, L)
         self.critic_leaf_means = native_c
-        self.critic_tree_weights = _magnitude_weights(
-            native_c, cnt_c, invert=self.invert_tree_weights
-        )
+        self.critic_tree_weights = _inverse_magnitude_weights(native_c, cnt_c)
 
         # Adam moments are tied to the leaf partition, which has just changed.
         self._adam_mu = _LeafAdam(self.actor_leaf_means.shape)
@@ -737,7 +821,8 @@ class XGBoostTreeEngine:
         self.last_diagnostics["awr/mu_outside_box"] = float(
             np.mean(
                 (self.predict(states[:2000]) != self._forward(
-                    self._leaf_ids(states[:2000])[0])[0]).any(axis=1)
+                    self._leaf_ids(states[:2000], need_critic=False)[0])[0]
+                 ).any(axis=1)
             )
         )
         self.last_diagnostics["awr/beta"] = float(beta)
@@ -756,34 +841,112 @@ class XGBoostTreeEngine:
     def _as_leaf_ids(raw, n_est):
         return np.atleast_2d(raw).astype(np.int64).reshape(-1, n_est)
 
-    def _leaf_ids(self, states):
+    def _predict_threads(self, n_rows: int) -> int:
+        """Size XGBoost's thread pool for the batch about to be predicted.
+
+        XGBoost parallelises a prediction over rows and, told nothing, sizes the
+        OpenMP region from the machine's core count.  A single-row prediction has
+        nothing to spread over threads, so that region is pure overhead: opening
+        and closing it costs more than walking a few hundred shallow trees, by an
+        order of magnitude on a many-core node.  Deployment calls the policy one
+        observation at a time, so small batches are predicted single-threaded and
+        only the AWR rebuild's buffer gets the full pool (0 is XGBoost's "every
+        core").  The setting is sticky on a booster, so it is written only when it
+        changes.
+        """
+        want = self.inference_nthread if n_rows <= self.small_batch_rows else 0
+        if want != self._predict_nthread_state:
+            for b in (list(self.actor_models or [])
+                      + ([self.critic_model] if self.critic_model is not None else [])):
+                b.set_param({"nthread": want})
+            self._predict_nthread_state = want
+        return want
+
+    def _ensure_flat(self):
+        """Compile the split structures once per ensemble; disable on failure."""
+        if not self.fast_inference or self.actor_models is None:
+            return False
+        if self._flat_actor is not None:
+            return True
+        try:
+            self._flat_actor = [compile_flat_trees(m, self.n_estimators)
+                                for m in self.actor_models]
+            self._flat_critic = (
+                compile_flat_trees(self.critic_model, self.n_estimators)
+                if self.critic_model is not None else None)
+        except Exception as exc:
+            warnings.warn(f"flat tree compilation failed ({exc}); falling back "
+                          f"to XGBoost for inference")
+            self.fast_inference = False
+            self._flat_actor = self._flat_critic = None
+            return False
+        return True
+
+    def _leaf_ids(self, states, need_actor=True, need_critic=True):
         """Per-dimension leaf assignments, (N, n_estimators) each.
 
         In shared mode all dimensions index the *same* tree structure, so one
         `pred_leaf` call is made and the resulting array is reused for every
         dimension.  Everything downstream is agnostic to which mode is active.
+
+        Each booster asked for leaf ids is a separate call into XGBoost, and on a
+        single observation that call is almost all fixed overhead, so callers say
+        which half they need: a deterministic action never uses the critic's
+        leaves, and a value never uses the actor's.
         """
-        d = self._dmatrix(states)
         n_est = self.n_estimators
+        n_rows = (states.shape[0] if getattr(states, "ndim", 0) == 2
+                  else len(np.atleast_2d(states)))
 
-        if self.shared_tree_structure:
-            shared = self._as_leaf_ids(
-                self.actor_models[0].predict(d, pred_leaf=True), n_est
+        # Small batches - which is what deployment and rollout collection ask for
+        # - are walked in numpy, avoiding the DMatrix and the library call.  The
+        # AWR rebuild's buffer stays on XGBoost: its batched path amortises the
+        # overhead over tens of thousands of rows, and the (N, K) intermediates a
+        # numpy walk would need are large.
+        if (n_rows <= self.small_batch_rows and self._ensure_flat()
+                and not (need_critic and self._flat_critic is None
+                         and self.critic_model is not None)):
+            X = np.atleast_2d(np.asarray(states, dtype=np.float64))
+            actor_ids = critic_ids = None
+            if need_actor:
+                if self.shared_tree_structure:
+                    shared = flat_leaf_ids(self._flat_actor[0], X)
+                    np.clip(shared, 0, self._n_leaf_slots - 1, out=shared)
+                    actor_ids = [shared] * self.action_dim
+                else:
+                    actor_ids = [flat_leaf_ids(f, X) for f in self._flat_actor]
+                    for a in actor_ids:
+                        np.clip(a, 0, self._n_leaf_slots - 1, out=a)
+            if need_critic and self._flat_critic is not None:
+                critic_ids = flat_leaf_ids(self._flat_critic, X)
+                np.clip(critic_ids, 0, self._n_leaf_slots - 1, out=critic_ids)
+            return actor_ids, critic_ids
+
+        nthread = self._predict_threads(n_rows)
+        d = self._dmatrix(states, nthread=nthread or None)
+
+        actor_ids = None
+        if need_actor:
+            if self.shared_tree_structure:
+                shared = self._as_leaf_ids(
+                    self.actor_models[0].predict(d, pred_leaf=True), n_est
+                )
+                np.clip(shared, 0, self._n_leaf_slots - 1, out=shared)
+                actor_ids = [shared] * self.action_dim
+            else:
+                actor_ids = [
+                    self._as_leaf_ids(m.predict(d, pred_leaf=True), n_est)
+                    for m in self.actor_models
+                ]
+                for a in actor_ids:
+                    np.clip(a, 0, self._n_leaf_slots - 1, out=a)
+
+        critic_ids = None
+        if need_critic:
+            critic_ids = self._as_leaf_ids(
+                self.critic_model.predict(d, pred_leaf=True), n_est
             )
-            np.clip(shared, 0, self._n_leaf_slots - 1, out=shared)
-            actor_ids = [shared] * self.action_dim
-        else:
-            actor_ids = [
-                self._as_leaf_ids(m.predict(d, pred_leaf=True), n_est)
-                for m in self.actor_models
-            ]
-            for a in actor_ids:
-                np.clip(a, 0, self._n_leaf_slots - 1, out=a)
-
-        critic_ids = self._as_leaf_ids(
-            self.critic_model.predict(d, pred_leaf=True), n_est
-        )
-        np.clip(critic_ids, 0, self._n_leaf_slots - 1, out=critic_ids)
+            np.clip(critic_ids, 0, self._n_leaf_slots - 1, out=critic_ids)
         return actor_ids, critic_ids
 
     def _forward(self, actor_ids):
@@ -838,7 +1001,7 @@ class XGBoostTreeEngine:
             lp = np.full(n, -np.sum(np.log(self.action_high - self.action_low)))
             return np.clip(raw, self.action_low, self.action_high), raw, lp
 
-        actor_ids, _ = self._leaf_ids(obs)
+        actor_ids, _ = self._leaf_ids(obs, need_critic=False)
         mu, var = self._forward(actor_ids)
         raw = mu + np.sqrt(var) * self._draw_noise(mu.shape)
         lp = self._log_prob(raw, mu, var)
@@ -876,14 +1039,15 @@ class XGBoostTreeEngine:
             )
         if not deterministic:
             return self.pick_action(obs)[0]
-        actor_ids, _ = self._leaf_ids(obs)
+        actor_ids, _ = self._leaf_ids(obs, need_critic=False)
         mu, _ = self._forward(actor_ids)
         return np.clip(mu, self.action_low, self.action_high)
 
     def predict_value(self, obs):
         if self.critic_model is None:
             return np.zeros(len(obs))
-        _, critic_ids = self._leaf_ids(np.asarray(obs, dtype=np.float32))
+        _, critic_ids = self._leaf_ids(np.asarray(obs, dtype=np.float32),
+                                      need_actor=False)
         return self._value(critic_ids)
 
     # ------------------------------------------------------------------ #
@@ -972,29 +1136,16 @@ class XGBoostTreeEngine:
                 if self.var_update == "log":
                     # Multiplicative: every leaf moves by the same fraction, so
                     # the aggregate sigma^2 = nu^2 * sum_i v_i moves by that
-                    # fraction too, with no K or nu correction needed - and no
-                    # tree weighting either, since introducing one here would
-                    # make different trees' leaves move by different fractions,
-                    # forfeiting exactly this invariant.
+                    # fraction too, with no K or nu correction needed.
                     self.actor_leaf_vars *= np.exp(
                         np.clip(lr_scale * self.var_lr * u_var, -0.5, 0.5))
                 else:
-                    # sigma^2 = nu^2 * sum_i v_i is a sum over K trees, so a
-                    # step needs distributing across them; weight each tree's
-                    # share by actor_var_tree_weights (inversely proportional
-                    # to that tree's own variance-leaf magnitude, summing to
-                    # 1) rather than a uniform 1/n_est - same rationale as the
-                    # mean update, but computed from the variance leaves
-                    # themselves rather than borrowed from the mean's decay
-                    # pattern. Weights summing to 1 replace the old /n_est.
+                    # sigma^2 = nu^2 * sum_i v_i  ->  a uniform delta on all K
+                    # trees moves the aggregate by nu^2 * K * delta, so divide.
                     var_step = (lr_scale * self.var_lr
                                 * (self.var_max - self.var_min)
-                                / (self.exploration_factor ** 2))
-                    for d in range(self.action_dim):
-                        self.actor_leaf_vars[d] += (
-                            var_step[d] * self.actor_var_tree_weights[d][:, None]
-                            * u_var[d]
-                        )
+                                / (self.exploration_factor ** 2 * n_est))
+                    self.actor_leaf_vars += var_step[:, None, None] * u_var
             if self.obs_dependent_std:
                 np.clip(self.actor_leaf_vars,
                         self.var_min[:, None, None], self.var_max[:, None, None],
@@ -1096,7 +1247,6 @@ class Hybrid_XGB:
         var_min: float = 1e-3,
         shared_tree_structure: bool = True,
         verify_reconstruction: bool = True,
-        invert_tree_weights: bool = False,
         **kwargs,
     ):
         self.env = env
@@ -1139,7 +1289,6 @@ class Hybrid_XGB:
             target_kl=target_kl,
             shared_tree_structure=shared_tree_structure,
             verify_reconstruction=verify_reconstruction,
-            invert_tree_weights=invert_tree_weights,
         )
 
         try:
@@ -1230,9 +1379,7 @@ class Hybrid_XGB:
         cfg = (f"n_estimators={e.n_estimators} max_depth={e.actor_params['max_depth']} "
                f"gamma={self.gamma} ppo_lr={e.ppo_lr} critic_lr={e.critic_lr} "
                f"exploration_rho={e.exploration_rho} nu={e.exploration_factor:.4f} "
-               f"var_mode={e.var_mode} var_update={e.var_update} "
-               f"invert_tree_weights={e.invert_tree_weights} "
-               f"use_ppo_clip={e.use_ppo_clip} "
+               f"var_mode={e.var_mode} use_ppo_clip={e.use_ppo_clip} "
                f"obs_dependent_std={e.obs_dependent_std} "
                f"awr_target_ess={e.awr_target_ess} awr_update_freq={self.awr_update_freq} "
                f"awr_buffer_size={self.awr_buffer['max_size']} n_steps={self.n_steps} "
@@ -1421,12 +1568,10 @@ class Hybrid_XGB:
             "actor_leaf_means": self.engine.actor_leaf_means,
             "actor_leaf_vars": self.engine.actor_leaf_vars,
             "actor_tree_weights": self.engine.actor_tree_weights,
-            "actor_var_tree_weights": self.engine.actor_var_tree_weights,
             "critic_leaf_means": self.engine.critic_leaf_means,
             "critic_tree_weights": self.engine.critic_tree_weights,
             "n_leaf_slots": self.engine._n_leaf_slots,
             "shared_tree_structure": self.engine.shared_tree_structure,
-            "invert_tree_weights": self.engine.invert_tree_weights,
             "log_std": getattr(self.engine, "log_std", None),
             "num_timesteps": self.num_timesteps,
         }
@@ -1445,26 +1590,15 @@ class Hybrid_XGB:
             b = xgb.Booster()
             b.load_model(bytearray(blob["critic"]))
             self.engine.critic_model = b
+        self.engine._predict_nthread_state = None
+        self.engine._flat_actor = self.engine._flat_critic = None
         self.engine.actor_leaf_means = blob["actor_leaf_means"]
         self.engine.actor_leaf_vars = blob["actor_leaf_vars"]
         self.engine.actor_tree_weights = blob["actor_tree_weights"]
-        # .get() for backward compatibility with checkpoints saved before Fix
-        # 15: fall back to a uniform (summing-to-1) weighting, matching what
-        # the old unconditional-/n_est additive update was equivalent to.
-        if "actor_var_tree_weights" in blob:
-            self.engine.actor_var_tree_weights = blob["actor_var_tree_weights"]
-        else:
-            n_est = self.engine.n_estimators
-            self.engine.actor_var_tree_weights = np.full(
-                self.engine.actor_tree_weights.shape, 1.0 / n_est
-            )
         self.engine.critic_leaf_means = blob["critic_leaf_means"]
         self.engine.critic_tree_weights = blob["critic_tree_weights"]
         self.engine._n_leaf_slots = blob["n_leaf_slots"]
         self.engine.shared_tree_structure = blob["shared_tree_structure"]
-        # .get() for backward compatibility with pre-Fix-15 checkpoints, which
-        # were all computed with the (then-only) inverse-magnitude scheme.
-        self.engine.invert_tree_weights = blob.get("invert_tree_weights", True)
         if blob["log_std"] is not None:
             self.engine.log_std = blob["log_std"]
         self.num_timesteps = blob["num_timesteps"]
