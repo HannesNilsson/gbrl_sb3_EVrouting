@@ -31,7 +31,12 @@ Outputs (under --out_dir):
     results/final_<tag>.json       scores, cost, params, provenance
     models/<tag>.*                 the trained agent (ev_models.save_model)
     tb/<tag>/                      SB3 logger output
-with tag = <algo>_<env>_<rank or trial>_seed<S>.
+with tag = <algo>_<env>_<rank or trial>[_<variant>]_seed<S>.
+
+Ablations: --override '{"awr_buffer_size": 50000}' replaces tuned values,
+--refit_lr_scale multiplies TERL's two leaf-refit rates (ppo_lr, critic_lr) and
+--refit_lr_decay lowers them linearly towards zero, one step per stage.  Any of
+these needs --variant NAME, which keeps the outputs apart from the plain runs.
 """
 from __future__ import annotations
 
@@ -40,6 +45,7 @@ import copy
 import csv
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -57,7 +63,7 @@ from tune_continuous import (ENVS, TERL_K, build_train_env, evaluate)
 from tune_ev_truck import (ALGOS, TERL_ALGOS, _load_algos, algo_kwargs_for,
                            check_awr_buffer_patch, env_count_for, sample_params,
                            score_from_history, train_staged)
-from ev_models import save_model, load_into, verify
+from ev_models import _actions, load_into, save_model
 from utils.helpers import set_seed
 
 FINAL_EVAL_SEED = 20_000
@@ -88,6 +94,36 @@ def pick_trial(db: Path, algo: str, env: str, rank: int | None,
     return ranked[rank - 1], rank, len(done)
 
 
+def set_refit_lr(engine, base, factor):
+    """Scale TERL's leaf-refit steps; `base` holds the rates at factor 1."""
+    for name, v in base.items():
+        setattr(engine, name, v * factor)
+
+
+def reload_check(model, obs, probe: Path):
+    """Reload the saved model in a child process and compare its actions.
+
+    GBRL sometimes segfaults while loading its files back.  In a child that
+    costs the check only, not this run's exit status.
+    """
+    np.savez(probe, obs=obs, act=_actions(model, obs))
+    try:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__),
+                            *sys.argv[1:], "--reload_child", str(probe)],
+                           capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        return "failed: reload timed out"
+    finally:
+        probe.unlink(missing_ok=True)
+    if r.returncode < 0:
+        return f"failed: reload killed by signal {-r.returncode}"
+    for line in r.stdout.splitlines():
+        if line.startswith("RELOAD "):
+            diff = float(line.split()[1])
+            return [diff <= 1e-4, diff]
+    return "failed: " + (r.stderr.strip().splitlines() or ["no output"])[-1][:300]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -110,7 +146,19 @@ def main():
     ap.add_argument("--no_save", action="store_true")
     ap.add_argument("--verbose", type=int, default=0)
     ap.add_argument("--out_dir", required=True)
+    ap.add_argument("--override", type=json.loads, default={})
+    ap.add_argument("--refit_lr_scale", type=float, default=1.0)
+    ap.add_argument("--refit_lr_decay", action="store_true")
+    ap.add_argument("--variant", default=None)
+    ap.add_argument("--reload_child", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args()
+    changed = bool(args.override or args.refit_lr_scale != 1.0
+                   or args.refit_lr_decay)
+    if changed and not args.variant:
+        raise SystemExit("changed settings need a --variant name")
+    if ((args.refit_lr_scale != 1.0 or args.refit_lr_decay)
+            and args.algo not in TERL_ALGOS):
+        raise SystemExit("--refit_lr_* applies to terl_* only")
     if args.trial is None and args.rank is None:
         args.rank = 1
 
@@ -137,12 +185,21 @@ def main():
                       n_estimators=TERL_K if args.algo in TERL_ALGOS else None,
                       nu_rule=args.nu_rule, obs_dependent_std="true")
     n_envs = env_count_for(args.algo, int(p.pop("num_envs", n_envs)))
+    unknown = set(args.override) - set(p)
+    if unknown:
+        raise SystemExit(f"--override: not tuned settings: {sorted(unknown)}")
+    p.update(args.override)
+    if args.refit_lr_scale != 1.0:
+        p["ppo_lr"] *= args.refit_lr_scale
+        p["critic_lr"] *= args.refit_lr_scale
 
     registry = _load_algos()
     cls = registry[args.algo]
     check_awr_buffer_patch(args.algo)
 
     which = f"r{rank}" if args.trial is None else f"t{trial.number:03d}"
+    if args.variant:
+        which += f"_{args.variant}"
     tag = f"{args.algo}_{args.env}_{which}_seed{args.seed}"
     out = Path(args.out_dir)
     res_dir, mdl_dir, tb_dir = out / "results", out / "models", out / "tb"
@@ -161,8 +218,18 @@ def main():
                           float(p.get("gamma", 0.99)))
     kwargs = algo_kwargs_for(args.algo, p, args.seed, args.device, args.verbose,
                              cls=cls, total_steps=args.total_steps)
-    kwargs_template = copy.deepcopy(kwargs)
     model = cls(env=env, **kwargs)
+
+    if args.reload_child:
+        load_into(model, mdl_dir / tag, args.device)
+        with np.load(args.reload_child) as z:
+            diff = np.max(np.abs(_actions(model, z["obs"]) - z["act"]))
+        print(f"RELOAD {float(diff)}", flush=True)
+        return
+
+    refit_base = ({n: copy.deepcopy(getattr(model.engine, n)) for n in
+                   ("ppo_lr", "critic_lr", "var_lr", "mu_step")}
+                  if args.refit_lr_decay else None)
 
     from stable_baselines3.common.utils import configure_logger
     model.set_logger(configure_logger(args.verbose, str(tb_dir / tag), args.algo,
@@ -186,6 +253,8 @@ def main():
         with curve_path.open("a", newline="") as fh:
             csv.writer(fh).writerow([step, r, round(wall, 1)])
         print(f"  {step:>9d}  return {r:9.1f}  [{wall / 60:6.1f} min]", flush=True)
+        if refit_base:
+            set_refit_lr(m.engine, refit_base, 1.0 - step / args.total_steps)
         return True
 
     status, note = "completed", None
@@ -212,13 +281,6 @@ def main():
             saved = str(ckpt)
         except Exception as exc:
             print(f"  (saving the model failed: {type(exc).__name__}: {exc})")
-    # GBRL with separate actor/critic ensembles (shared_tree_struct=False)
-    # dies in native code when the saved files are loaded back, taking the
-    # process with it, so the reload check is skipped there.
-    verified = ("skipped: GBRL separate-model reload crashes"
-                if args.algo.endswith("_gbrl") and not p.get("shared_tree_struct", True)
-                else None)
-
     result = {
         "algo": args.algo, "env": args.env, "seed": args.seed,
         "total_steps": args.total_steps, "status": status, "status_detail": note,
@@ -236,20 +298,16 @@ def main():
         "n_trials_completed": n_done, "tuned_value": trial.value,
         "tuned_tail_return": trial.user_attrs.get("tail_return"),
         "params_raw": trial.params, "params": p,
-        "model": saved, "model_verified": verified,
+        "model": saved, "model_verified": None,
+        "variant": args.variant, "override": args.override,
+        "refit_lr_scale": args.refit_lr_scale,
+        "refit_lr_decay": args.refit_lr_decay,
     }
     res_path = res_dir / f"final_{tag}.json"
-    # Written before the reload check, which runs native code that can crash.
     res_path.write_text(json.dumps(result, indent=2, default=str))
-    if saved and verified is None:
-        try:
-            fresh = cls(env=build_train_env(args.env, n_envs, args.seed, stats,
-                                            float(p.get("gamma", 0.99))),
-                        **copy.deepcopy(kwargs_template))
-            load_into(fresh, ckpt, args.device)
-            result["model_verified"] = verify(model, fresh, env.reset())
-        except Exception as exc:
-            result["model_verified"] = f"failed: {type(exc).__name__}: {exc}"
+    if saved:
+        result["model_verified"] = reload_check(model, env.reset(),
+                                                mdl_dir / f"{tag}.probe.npz")
         res_path.write_text(json.dumps(result, indent=2, default=str))
     print(f"{status}: score {result['score']}  tail {result['tail_return']}  "
           f"final({args.n_final_episodes} ep) {final_return}  "
