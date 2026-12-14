@@ -28,6 +28,8 @@
 #   BUDGET     steps per trial/seed (default 200000)
 #   N_TRIALS   trials per search    (default 30)
 #   N_SEEDS    seeds per trial      (default 2)
+#   WARM_DIR   earlier search to start from: queues WARM_DIR's top 5 trials, or
+#              the contents of TUNE_DIR/queue_<agent>_<env>.json if that exists
 #   EXTRA      extra tune_continuous.py flags, e.g. "--n_stages 2 --no_prune"
 
 if [ -z "${SLURM_JOB_ID:-}" ]; then
@@ -68,6 +70,12 @@ if [[ $ALGO == *_gbrl ]]; then N_JOBS=${N_JOBS:-1}
 elif [[ $ENV == EVCharging-caltech ]]; then N_JOBS=${N_JOBS:-4}
 else N_JOBS=${N_JOBS:-2}; fi
 mkdir -p $TUNE_DIR
+WARM=()
+if [ -f "$TUNE_DIR/queue_${ALGO}_${ENV}.json" ]; then
+    WARM=(--warm_start_queue "$TUNE_DIR/queue_${ALGO}_${ENV}.json")
+elif [ -n "${WARM_DIR:-}" ]; then
+    WARM=(--warm_start_db "$WARM_DIR/tune_${ALGO}_${ENV}.db")
+fi
 
 echo "task=$ID agent=$ALGO env=$ENV budget=$BUDGET trials=$N_TRIALS seeds=$N_SEEDS jobs=$N_JOBS dir=$TUNE_DIR"
 
@@ -77,4 +85,4 @@ srun python scripts/tune_continuous.py \
     --n_jobs "$N_JOBS" \
     --log_dir "$TUNE_DIR" \
     --storage "$TUNE_DIR/tune_${ALGO}_${ENV}.db" \
-    ${EXTRA:-}
+    "${WARM[@]}" ${EXTRA:-}

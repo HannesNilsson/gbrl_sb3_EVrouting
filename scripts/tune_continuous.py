@@ -307,6 +307,51 @@ def write_best(study, args):
     return out
 
 
+def queue_warm_start(study, db, k, queue=None):
+    """Queue the first trials of a fresh study."""
+    if queue:
+        items = [(e["label"], e["params"])
+                 for e in json.loads(Path(queue).read_text())]
+    else:
+        src = f"sqlite:///{db}"
+        names = optuna.get_all_study_names(src)
+        if len(names) != 1:
+            raise SystemExit(f"{db} holds {len(names)} studies; expected 1")
+        old = optuna.load_study(study_name=names[0], storage=src)
+        ranked = sorted((t for t in old.trials
+                         if t.state == optuna.trial.TrialState.COMPLETE
+                         and t.value is not None and np.isfinite(t.value)),
+                        key=lambda t: -t.value)[:k]
+        items = [(f"trial {t.number}", t.params) for t in ranked]
+    for label, params in items:
+        study.enqueue_trial(params, user_attrs={"warm_start_from": label})
+    print(f"queued {len(items)} warm-start trial(s): {[l for l, _ in items]}",
+          flush=True)
+
+
+def requeue_interrupted(study):
+    """Close trials a killed job left RUNNING and queue their settings again.
+
+    One process runs a study at a time, so at start-up every RUNNING trial is a
+    dead one.  Without this it would stay RUNNING for good, and an interrupted
+    warm-start trial would never be evaluated.
+    """
+    stale = [t for t in study.get_trials(deepcopy=False)
+             if t.state == optuna.trial.TrialState.RUNNING]
+    for t in stale:
+        study.tell(t.number, state=optuna.trial.TrialState.FAIL)
+        # Killed before any setting was drawn: nothing to repeat, unless it was
+        # a queued trial, whose settings are kept in fixed_params.
+        params = {**(t.system_attrs.get("fixed_params") or {}), **t.params}
+        if params:
+            study.enqueue_trial(params, user_attrs={
+                "warm_start_from": t.user_attrs.get("warm_start_from"),
+                "repeats_trial": t.number})
+    if stale:
+        print(f"re-queued interrupted trial(s) {[t.number for t in stale]}",
+              flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -344,6 +389,9 @@ def main():
                          "whose best --warm_start_k completed trials are queued "
                          "as this search's first trials")
     ap.add_argument("--warm_start_k", type=int, default=5)
+    ap.add_argument("--warm_start_queue", type=str, default=None,
+                    help="JSON list of {label, params} to queue instead of the "
+                         "top trials of --warm_start_db")
     args = ap.parse_args()
     if not 1 <= args.score_last <= args.n_stages:
         raise SystemExit("--score_last must be between 1 and --n_stages")
@@ -377,23 +425,11 @@ def main():
     done = len([t for t in study.trials
                 if t.state in (optuna.trial.TrialState.COMPLETE,
                                optuna.trial.TrialState.PRUNED)])
-    if args.warm_start_db and not study.trials:
-        # Only on a fresh study: on a resumed one the queued trials are
-        # already in the database (run or still waiting).
-        src = f"sqlite:///{args.warm_start_db}"
-        names = optuna.get_all_study_names(src)
-        if len(names) != 1:
-            raise SystemExit(f"{args.warm_start_db} holds {len(names)} studies")
-        old = optuna.load_study(study_name=names[0], storage=src)
-        ranked = sorted((t for t in old.trials
-                         if t.state == optuna.trial.TrialState.COMPLETE
-                         and t.value is not None and np.isfinite(t.value)),
-                        key=lambda t: -t.value)[:args.warm_start_k]
-        for t in ranked:
-            study.enqueue_trial(t.params, user_attrs={"warm_start_from": t.number},
-                                skip_if_exists=True)
-        print(f"queued {len(ranked)} warm-start trial(s) from {args.warm_start_db}: "
-              f"{[t.number for t in ranked]}", flush=True)
+    if study.trials:
+        requeue_interrupted(study)
+    elif args.warm_start_queue or args.warm_start_db:
+        queue_warm_start(study, args.warm_start_db, args.warm_start_k,
+                         args.warm_start_queue)
     remaining = max(0, args.n_trials - done)
     print(f"{args.algo} on {args.env}: budget {args.budget} x {args.n_seeds} seeds, "
           f"{done} trial(s) done, {remaining} to go, device {args.device}",
