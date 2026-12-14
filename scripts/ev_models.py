@@ -27,6 +27,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import shutil
+import struct
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -77,6 +80,42 @@ def has_saved_model(path) -> bool:
     return path is not None and Path(f"{path}.model.json").is_file()
 
 
+def _trim_gbrl_capacity(src: Path, dst: Path):
+    """Copy a .gbrl_model file with its reserved capacity cut to what is used.
+
+    GBRL 1.1.6 allocates a loaded ensemble at its maximum size, and computes
+    max_leaves * max_depth * MAX_CHAR_SIZE in 32-bit ints.  GPU-trained greedy
+    trees of depth 5 reserve 250k * 2^5 leaves, so that overflows (5.1e9) and
+    the load writes past the buffer and segfaults.  The trees in the file are
+    intact; only the capacity recorded in its header has to change.
+
+    Header: 24-byte serializationHeader, then ensembleMetaData, which starts
+    with int32 n_leaves, n_trees, max_trees, max_leaves.
+    """
+    shutil.copyfile(src, dst)
+    with open(dst, "r+b") as fh:
+        fh.seek(24)
+        n_leaves, n_trees, max_trees, max_leaves = struct.unpack("<4i", fh.read(16))
+        if not (0 <= n_leaves <= max_leaves and 0 <= n_trees <= max_trees):
+            raise ValueError(f"{src}: unexpected GBRL header "
+                             f"{(n_leaves, n_trees, max_trees, max_leaves)}")
+        fh.seek(32)
+        fh.write(struct.pack("<2i", min(max_trees, n_trees + 1),
+                             min(max_leaves, n_leaves + 64)))
+
+
+def _load_gbrl(ac_cls, path: Path, device):
+    with tempfile.TemporaryDirectory(prefix="gbrl_load_") as tmp:
+        for name in (path.name, f"{path.name}_policy", f"{path.name}_value"):
+            src = path.parent / f"{name}.gbrl_model"
+            if src.is_file():
+                _trim_gbrl_capacity(src, Path(tmp) / src.name)
+        meta = path.parent / f"{path.name}.gbrl_meta"
+        if meta.is_file():
+            shutil.copyfile(meta, Path(tmp) / meta.name)
+        return ac_cls.load_learner(str(Path(tmp) / path.name), device)
+
+
 def load_into(model, path, device="cpu"):
     """Load the saved weights at `path` into a freshly constructed `model`."""
     path = Path(path)
@@ -86,7 +125,7 @@ def load_into(model, path, device="cpu"):
         import torch
         ac_cls = type(model.policy.model)
         with contextlib.redirect_stdout(io.StringIO()):
-            model.policy.model = ac_cls.load_learner(str(path), device)
+            model.policy.model = _load_gbrl(ac_cls, path, device)
         std_file = Path(f"{path}_log_std.pt")
         if std_file.is_file() and getattr(model.policy, "log_std", None) is not None:
             saved = torch.load(std_file, map_location="cpu")
