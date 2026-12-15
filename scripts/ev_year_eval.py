@@ -87,7 +87,8 @@ def soh_levels_for(env_kwargs):
 
 
 def evaluate_year_round(model, env_kwargs, episodes_per_month: int = 10,
-                        deterministic: bool = True, soh_levels=None):
+                        deterministic: bool = True, soh_levels=None,
+                        env_hook=None):
     """Run the stratified evaluation; returns one dict per episode.
 
     Uses a plain (non-vectorised) env so the clock can be set *before* each
@@ -111,6 +112,10 @@ def evaluate_year_round(model, env_kwargs, episodes_per_month: int = 10,
     # it restores a new pack, so it must be on to evaluate at a chosen SoH.
     kwargs["persist_battery"] = True
     env = make_nn_env(**kwargs)
+    # env_hook(env) -> env changes the built env (or wraps it), for tests under
+    # shifted conditions; the observation scaling is already fixed by then.
+    if env_hook is not None:
+        env = env_hook(env)
     base = env.unwrapped
     rows = []
     for month, start, seed, soh in schedule(episodes_per_month, _n_years(env),
