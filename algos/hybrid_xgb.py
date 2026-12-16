@@ -110,6 +110,12 @@ def booster_trees(booster) -> list[dict]:
     float32; read straight into a Python float it becomes a slightly different
     float64, so an observation lying exactly on a threshold - common, because
     `hist` puts thresholds on data values - would take the other branch.
+
+    Categorical splits (features declared with XGBoost's categorical support)
+    carry "split_type": "categorical" and "categories", the category values
+    sent to the *right* ("no") child; every other value, including categories
+    never seen in training, goes left ("yes"), and a missing value follows
+    "missing".  Checked on 3.2 against `predict(pred_leaf=True)`.
     """
     model = json.loads(bytes(booster.save_raw("json")))
     trees = model["learner"]["gradient_booster"]["model"]["trees"]
@@ -119,6 +125,12 @@ def booster_trees(booster) -> list[dict]:
         split_idx, split_cond = t["split_indices"], t["split_conditions"]
         default_left, base_w = t["default_left"], t["base_weights"]
         k = int(t["tree_param"].get("size_leaf_vector", "1") or 1)
+        split_type = t.get("split_type") or [0] * len(left)
+        cat_sets = {}
+        for j, nid in enumerate(t.get("categories_nodes") or []):
+            seg = int(t["categories_segments"][j])
+            size = int(t["categories_sizes"][j])
+            cat_sets[int(nid)] = [int(c) for c in t["categories"][seg:seg + size]]
 
         def leaf_value(nid):
             if k > 1:
@@ -141,12 +153,27 @@ def booster_trees(booster) -> list[dict]:
                 "yes": yes, "no": no,
                 "missing": yes if int(default_left[nid]) else no,
             }
+            if int(split_type[nid]) == 1:
+                nodes[nid]["split_type"] = "categorical"
+                nodes[nid]["categories"] = cat_sets.get(nid, [])
             stack.extend((yes, no))
         for node in nodes.values():
             if "yes" in node:
                 node["children"] = [nodes[node["yes"]], nodes[node["no"]]]
         out.append(nodes[0])
     return out
+
+
+def booster_tree_info(booster) -> np.ndarray:
+    """Output (class) index of every tree, in tree order.
+
+    A multi-class booster built one output per tree interleaves its trees by
+    round - round r holds trees r*C .. r*C+C-1 - but the JSON's `tree_info` is
+    the authoritative record of which class each tree belongs to.
+    """
+    model = json.loads(bytes(booster.save_raw("json")))
+    return np.asarray(
+        model["learner"]["gradient_booster"]["model"]["tree_info"], dtype=np.int64)
 
 
 _FEAT_RE = re.compile(r"^f(\d+)$")
@@ -192,6 +219,26 @@ def compile_flat_trees(booster, n_trees):
     dleft = np.zeros(size, dtype=bool)
     # child[2j] is the "yes" branch of node j, child[2j+1] the "no" branch.
     child = np.zeros(2 * size, dtype=np.int64)
+    # Categorical splits, stored only if the booster has any.  cat_table[j, c]
+    # is True when category c goes to node j's "no" (right) child; the extra
+    # last column is all False and absorbs categories never seen in training,
+    # which XGBoost sends left.
+    cat_nodes = {}
+    for i, root in enumerate(trees):
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.get("split_type") == "categorical":
+                cat_nodes[i * n_nodes + int(node["nodeid"])] = node["categories"]
+            stack.extend(node.get("children") or [])
+    is_cat = cat_table = None
+    if cat_nodes:
+        width = max((max(c) for c in cat_nodes.values() if c), default=0) + 1
+        is_cat = np.zeros(size, dtype=bool)
+        cat_table = np.zeros((size, width + 1), dtype=bool)
+        for j, cats in cat_nodes.items():
+            is_cat[j] = True
+            cat_table[j, cats] = True
 
     depth = 0
     for i, root in enumerate(trees):
@@ -216,7 +263,8 @@ def compile_flat_trees(booster, n_trees):
                     "not a positional feature name; flat traversal assumes the "
                     "DMatrix was built from a plain array (f0, f1, ...).")
             feat[j] = int(m.group(1))
-            thr[j] = float(node["split_condition"])
+            if node.get("split_type") != "categorical":
+                thr[j] = float(node["split_condition"])
             yes, no = int(node["yes"]), int(node["no"])
             child[2 * j], child[2 * j + 1] = off + yes, off + no
             dleft[j] = int(node.get("missing", yes)) == yes
@@ -225,7 +273,27 @@ def compile_flat_trees(booster, n_trees):
 
     return dict(feat=feat, thr=thr, child=child, default_left=dleft,
                 offsets=np.arange(n_trees, dtype=np.int64) * n_nodes,
-                depth=int(depth), n_trees=int(n_trees), n_nodes=int(n_nodes))
+                depth=int(depth), n_trees=int(n_trees), n_nodes=int(n_nodes),
+                is_cat=is_cat, cat_table=cat_table)
+
+
+def _go_no_categorical(flat, node, v):
+    """Branch decision (True = "no"/right) for a tree with categorical splits.
+
+    Numeric nodes compare v >= threshold.  Categorical nodes go right when v is
+    one of the node's categories; an unseen category goes left.  A missing
+    value (NaN) - or a negative one, which XGBoost does not accept as a
+    category - follows the node's default direction.
+    """
+    is_cat, table = flat["is_cat"][node], flat["cat_table"]
+    width = table.shape[1] - 1
+    nan = np.isnan(v)
+    numeric = v >= flat["thr"][node]
+    bad = nan | (is_cat & (v < 0))
+    vi = np.where(nan | (v < 0) | (v >= width), width, v).astype(np.int64)
+    categorical = table[node, vi]
+    go_no = np.where(is_cat, categorical, numeric)
+    return np.where(bad, ~flat["default_left"][node], go_no)
 
 
 def flat_leaf_ids(flat, X):
@@ -241,6 +309,14 @@ def flat_leaf_ids(flat, X):
     # ones (MuJoCo) it reproduces XGBoost's rounding at a threshold.
     X = np.atleast_2d(np.asarray(X, dtype=np.float32)).astype(np.float64)
     finite = not np.isnan(X).any()
+
+    if flat.get("is_cat") is not None:
+        # Categorical splits: one general decision per level, for any batch.
+        node = offsets[None, :] + np.zeros((X.shape[0], 1), dtype=np.int64)
+        for _ in range(depth):
+            v = np.take_along_axis(X, feat[node], axis=1)
+            node = child[(node << 1) + _go_no_categorical(flat, node, v)]
+        return node - offsets[None, :]
 
     if X.shape[0] == 1:
         x = X[0]
@@ -491,7 +567,30 @@ class XGBoostTreeEngine:
         small_batch_rows: int = 64,
         fast_inference: bool = True,
         actor_micro: bool = True,
+        discrete: bool = False,
+        categorical_features=None,
     ):
+        # Discrete actions: action_dim is the number of actions, and the actor's
+        # action_dim outputs are the logits of a softmax policy.  The AWR rebuild
+        # becomes advantage-weighted classification (multi:softprob), the leaf
+        # refit uses dlog pi/dz = onehot(a) - pi, and ppo_lr is the logit step,
+        # in nats per micro-update.  The variance machinery is unused.
+        self.discrete = bool(discrete)
+        if self.discrete:
+            obs_dependent_std = False
+            shared_tree_structure = False   # categorical multi:softprob needs
+            carry_variance = False          # one output per tree in XGBoost
+        # Indices of observation features declared categorical to XGBoost (its
+        # native partition splits, not one-hot).  Values must be non-negative
+        # integer codes.
+        self.categorical_features = (
+            None if categorical_features is None
+            else sorted(int(i) for i in categorical_features))
+        self._feature_types = None
+        if self.categorical_features and shared_tree_structure:
+            raise ValueError(
+                "XGBoost (3.2) has no categorical splits for multi_output_tree; "
+                "pass shared_tree_structure=False with categorical_features.")
         self.action_dim = int(action_dim)
         self.n_estimators = int(n_estimators)
         self.ppo_lr = float(ppo_lr)
@@ -503,6 +602,8 @@ class XGBoostTreeEngine:
         # Leaf steps are Adam-normalised, so `ppo_lr` is a *fraction of the
         # action range* per micro-update, not a raw gradient multiplier.
         self.mu_step = self.ppo_lr * (self.action_high - self.action_low)
+        if self.discrete:
+            self.mu_step = np.full(self.action_dim, self.ppo_lr)
 
         self.use_ppo_clip = bool(use_ppo_clip)
         self.obs_dependent_std = bool(obs_dependent_std)
@@ -645,6 +746,16 @@ class XGBoostTreeEngine:
         if self.shared_tree_structure:
             # One tree per round, leaves carry an action_dim-vector.
             self.actor_params["multi_strategy"] = "multi_output_tree"
+        if self.discrete:
+            # One tree per class per round.  XGBoost fits its own intercept;
+            # it is recovered after each rebuild (_actor_base).
+            self.actor_params["objective"] = "multi:softprob"
+            self.actor_params["num_class"] = self.action_dim
+            del self.actor_params["base_score"]
+        # Per-output intercept of the actor's logits (discrete only).
+        self._actor_base = np.zeros(self.action_dim)
+        # Discrete: column indices of pred_leaf belonging to each class.
+        self._class_cols = None
 
         self.actor_models: list[xgb.Booster] | None = None
         self.critic_model: xgb.Booster | None = None
@@ -665,14 +776,21 @@ class XGBoostTreeEngine:
     # Data plumbing
     # ------------------------------------------------------------------ #
 
-    @staticmethod
-    def _dmatrix(X, label=None, weight=None, nthread=None):
+    def _dmatrix(self, X, label=None, weight=None, nthread=None):
         X = np.asarray(X, dtype=np.float32)
         if X.ndim == 1:
             X = X.reshape(-1, 1)
+        kw = {}
+        if self.categorical_features:
+            if self._feature_types is None or len(self._feature_types) != X.shape[1]:
+                ft = ["q"] * X.shape[1]
+                for i in self.categorical_features:
+                    ft[i] = "c"
+                self._feature_types = ft
+            kw = dict(feature_types=self._feature_types, enable_categorical=True)
         if nthread is None:
-            return xgb.DMatrix(X, label=label, weight=weight)
-        return xgb.DMatrix(X, label=label, weight=weight, nthread=int(nthread))
+            return xgb.DMatrix(X, label=label, weight=weight, **kw)
+        return xgb.DMatrix(X, label=label, weight=weight, nthread=int(nthread), **kw)
 
     # ------------------------------------------------------------------ #
     # Macro update (AWR)
@@ -681,7 +799,11 @@ class XGBoostTreeEngine:
     def train_macro_awr(self, states, actions, advantages, returns):
         """Rebuild both ensembles from the replay buffer with AWR."""
         states = np.asarray(states, dtype=np.float32)
-        actions = np.asarray(actions, dtype=np.float64).reshape(-1, self.action_dim)
+        if self.discrete:
+            labels = np.rint(np.asarray(actions, dtype=np.float64).ravel()).astype(np.int64)
+            actions = None
+        else:
+            actions = np.asarray(actions, dtype=np.float64).reshape(-1, self.action_dim)
         returns = np.asarray(returns, dtype=np.float64).ravel()
         adv = np.asarray(advantages, dtype=np.float64).ravel()
 
@@ -720,7 +842,17 @@ class XGBoostTreeEngine:
         )
 
         # ---- actor: AWR-weighted regression onto the actions ------------------
-        if self.shared_tree_structure:
+        # (discrete: AWR-weighted classification of the action taken - the
+        # weighted maximum-likelihood objective of AWR for a softmax policy)
+        if self.discrete:
+            self.actor_models = [
+                xgb.train(
+                    self.actor_params,
+                    self._dmatrix(states, label=labels, weight=weights),
+                    num_boost_round=n_est,
+                )
+            ]
+        elif self.shared_tree_structure:
             self.actor_models = [
                 xgb.train(
                     self.actor_params,
@@ -748,6 +880,18 @@ class XGBoostTreeEngine:
         # leaves longer than 3 (see booster_trees).  Counts and variances are
         # computed from the data, so no stats are needed from XGBoost.
         actor_trees = [booster_trees(m) for m in self.actor_models]
+        if self.discrete:
+            # One booster, n_est trees per class, interleaved by round.
+            info = booster_tree_info(self.actor_models[0])
+            cols = [np.flatnonzero(info == k) for k in range(self.action_dim)]
+            if (len(actor_trees[0]) != n_est * self.action_dim
+                    or any(len(c) != n_est for c in cols)):
+                raise RuntimeError(
+                    f"discrete actor produced {len(actor_trees[0])} trees "
+                    f"({[len(c) for c in cols]} per class), expected {n_est} "
+                    f"per class for {self.action_dim} classes.")
+            self._class_cols = cols
+            actor_trees = [[actor_trees[0][j] for j in c] for c in cols]
         for k, dump in enumerate(actor_trees):
             if len(dump) != n_est:
                 raise RuntimeError(
@@ -771,10 +915,19 @@ class XGBoostTreeEngine:
 
         L = int(max_lid) + 1
         self._n_leaf_slots = L
-        base = float(self.actor_params["base_score"])
+        base = float(self.actor_params.get("base_score", 0.0))
 
         # ---- actor leaf means, variances, tree weights -----------------------
-        if self.shared_tree_structure:
+        if self.discrete:
+            native = np.stack([
+                _native_leaf_array(actor_leaves[d], n_est, max_lid)
+                for d in range(self.action_dim)
+            ])                                           # (C, n_est, L)
+            full_ids = self._as_leaf_ids(
+                self.actor_models[0].predict(d_eval, pred_leaf=True),
+                n_est * self.action_dim)
+            leaf_ids_per_dim = [full_ids[:, c] for c in self._class_cols]
+        elif self.shared_tree_structure:
             native = _native_leaf_array_multi(
                 actor_leaves[0], n_est, max_lid, self.action_dim
             )                                            # (D, n_est, L)
@@ -803,7 +956,12 @@ class XGBoostTreeEngine:
         )
         self.actor_tree_weights = np.zeros((self.action_dim, n_est))
 
-        if self.verify_reconstruction:
+        if self.discrete:
+            # Raw margins (logits); always needed, to recover the intercept.
+            ref = np.asarray(
+                self.actor_models[0].predict(d_eval, output_margin=True),
+                dtype=np.float64).reshape(len(states), self.action_dim)
+        elif self.verify_reconstruction:
             ref = np.asarray(
                 self.actor_models[0].predict(d_eval), dtype=np.float64
             ).reshape(len(states), -1) if self.shared_tree_structure else np.stack(
@@ -819,6 +977,20 @@ class XGBoostTreeEngine:
         rounds = np.arange(n_est)
         for d in range(self.action_dim):
             leaf_ids = leaf_ids_per_dim[d]
+            if self.discrete:
+                # logit_d = intercept_d + sum of leaves; XGBoost's intercept is
+                # whatever it fitted, so read it off the margins.
+                b = ref[:, d] - native[d][rounds, leaf_ids].sum(axis=1)
+                self._actor_base[d] = float(np.median(b))
+                err = np.max(np.abs(b - self._actor_base[d]))
+                if err > 1e-3 * max(1.0, np.max(np.abs(ref[:, d]))):
+                    raise RuntimeError(
+                        f"discrete actor class {d}: margin minus leaf sum is not "
+                        f"constant (max dev {err:.3e}); leaf layout mismatch.")
+                cnt, _, _ = _leaf_stats(leaf_ids, np.zeros(len(states)), n_est, L)
+                self.actor_leaf_means[d] = native[d]
+                self.actor_tree_weights[d] = _inverse_magnitude_weights(native[d], cnt)
+                continue
             pred = base + native[d][rounds, leaf_ids].sum(axis=1)
             if self.verify_reconstruction:
                 err = np.max(np.abs(pred - ref[:, d]))
@@ -890,13 +1062,19 @@ class XGBoostTreeEngine:
         self._adam_v = _LeafAdam(self.critic_leaf_means.shape)
         self._return_scale = float(returns.std() + 1e-8)
 
-        self.last_diagnostics["awr/mu_outside_box"] = float(
-            np.mean(
-                (self.predict(states[:2000]) != self._forward(
-                    self._leaf_ids(states[:2000], need_critic=False)[0])[0]
-                 ).any(axis=1)
+        if self.discrete:
+            p = self._softmax(self._forward(
+                self._leaf_ids(states[:2000], need_critic=False)[0])[0])
+            self.last_diagnostics["awr/policy_entropy"] = float(
+                -(p * np.log(np.maximum(p, 1e-12))).sum(axis=1).mean())
+        else:
+            self.last_diagnostics["awr/mu_outside_box"] = float(
+                np.mean(
+                    (self.predict(states[:2000]) != self._forward(
+                        self._leaf_ids(states[:2000], need_critic=False)[0])[0]
+                     ).any(axis=1)
+                )
             )
-        )
         self.last_diagnostics["awr/beta"] = float(beta)
         self.last_diagnostics["awr/weight_mean"] = float(weights.mean())
         self.last_diagnostics["awr/weight_max"] = float(weights.max())
@@ -934,6 +1112,15 @@ class XGBoostTreeEngine:
             self._predict_nthread_state = want
         return want
 
+    def _n_actor_trees(self) -> int:
+        """Trees per actor booster: n_est, or n_est per class if discrete."""
+        return self.n_estimators * (self.action_dim if self.discrete else 1)
+
+    def _split_classes(self, full_ids):
+        """Discrete: (N, n_est*C) leaf ids of the one booster -> per class."""
+        np.clip(full_ids, 0, self._n_leaf_slots - 1, out=full_ids)
+        return [full_ids[:, c] for c in self._class_cols]
+
     def _ensure_flat(self):
         """Compile the split structures once per ensemble; disable on failure."""
         if not self.fast_inference or self.actor_models is None:
@@ -941,7 +1128,7 @@ class XGBoostTreeEngine:
         if self._flat_actor is not None:
             return True
         try:
-            self._flat_actor = [compile_flat_trees(m, self.n_estimators)
+            self._flat_actor = [compile_flat_trees(m, self._n_actor_trees())
                                 for m in self.actor_models]
             self._flat_critic = (
                 compile_flat_trees(self.critic_model, self.n_estimators)
@@ -981,7 +1168,10 @@ class XGBoostTreeEngine:
             X = np.atleast_2d(np.asarray(states, dtype=np.float64))
             actor_ids = critic_ids = None
             if need_actor:
-                if self.shared_tree_structure:
+                if self.discrete:
+                    actor_ids = self._split_classes(
+                        flat_leaf_ids(self._flat_actor[0], X))
+                elif self.shared_tree_structure:
                     shared = flat_leaf_ids(self._flat_actor[0], X)
                     np.clip(shared, 0, self._n_leaf_slots - 1, out=shared)
                     actor_ids = [shared] * self.action_dim
@@ -999,7 +1189,11 @@ class XGBoostTreeEngine:
 
         actor_ids = None
         if need_actor:
-            if self.shared_tree_structure:
+            if self.discrete:
+                actor_ids = self._split_classes(self._as_leaf_ids(
+                    self.actor_models[0].predict(d, pred_leaf=True),
+                    self._n_actor_trees()))
+            elif self.shared_tree_structure:
                 shared = self._as_leaf_ids(
                     self.actor_models[0].predict(d, pred_leaf=True), n_est
                 )
@@ -1030,6 +1224,9 @@ class XGBoostTreeEngine:
         mu = np.empty((n, self.action_dim))
         for d in range(self.action_dim):
             mu[:, d] = self.actor_leaf_means[d][rounds, actor_ids[d]].sum(axis=1)
+        if self.discrete:
+            # Logits of the softmax policy; there is no variance.
+            return mu + self._actor_base[None, :], None
         mu += float(self.actor_params["base_score"])
 
         if self.obs_dependent_std:
@@ -1052,6 +1249,22 @@ class XGBoostTreeEngine:
         )
 
     @staticmethod
+    def _log_softmax(logits):
+        z = logits - logits.max(axis=1, keepdims=True)
+        return z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+
+    @classmethod
+    def _softmax(cls, logits):
+        return np.exp(cls._log_softmax(logits))
+
+    def _sample_discrete(self, logits):
+        """Sample from softmax(logits) by the Gumbel-max trick."""
+        g = -np.log(-np.log(np.random.uniform(1e-12, 1.0, size=logits.shape)))
+        a = np.argmax(logits + g, axis=1)
+        lp = self._log_softmax(logits)[np.arange(len(a)), a]
+        return a, lp
+
+    @staticmethod
     def _log_prob(actions, mu, var):
         return (
             -0.5 * (((actions - mu) ** 2) / var + np.log(var) + np.log(2.0 * np.pi))
@@ -1065,6 +1278,14 @@ class XGBoostTreeEngine:
         """Sample an action.  Returns (clipped, raw, log_prob)."""
         obs = np.asarray(obs, dtype=np.float32)
         n = len(obs)
+
+        if self.discrete:
+            if self.actor_models is None:
+                a = np.random.randint(self.action_dim, size=n)
+                return a, a, np.full(n, -np.log(self.action_dim))
+            actor_ids, _ = self._leaf_ids(obs, need_critic=False)
+            a, lp = self._sample_discrete(self._forward(actor_ids)[0])
+            return a, a, lp
 
         if self.actor_models is None:
             raw = np.random.uniform(
@@ -1103,6 +1324,11 @@ class XGBoostTreeEngine:
         obs = np.asarray(obs, dtype=np.float32)
         if obs.ndim == 1:
             obs = obs[None, :]
+        if self.discrete:
+            if self.actor_models is None or not deterministic:
+                return self.pick_action(obs)[0]
+            actor_ids, _ = self._leaf_ids(obs, need_critic=False)
+            return np.argmax(self._forward(actor_ids)[0], axis=1)
         if self.actor_models is None:
             return np.clip(
                 np.random.uniform(self.action_low, self.action_high,
@@ -1131,7 +1357,12 @@ class XGBoostTreeEngine:
             return {}
 
         states = np.asarray(states, dtype=np.float32)
-        actions = np.asarray(actions, dtype=np.float64).reshape(-1, self.action_dim)
+        if self.discrete:
+            a_idx = np.rint(np.asarray(actions, dtype=np.float64).ravel()).astype(np.int64)
+            onehot = np.eye(self.action_dim)[a_idx]
+            actions = None
+        else:
+            actions = np.asarray(actions, dtype=np.float64).reshape(-1, self.action_dim)
         old_lp = np.asarray(old_log_probs, dtype=np.float64).ravel()
         adv = np.asarray(advantages, dtype=np.float64).ravel()
         returns = np.asarray(returns, dtype=np.float64).ravel()
@@ -1150,9 +1381,12 @@ class XGBoostTreeEngine:
         for _epoch in range(self.n_ppo_epochs if self.actor_micro else 0):
             epochs_run += 1
             mu, var = self._forward(actor_ids)
+            if self.discrete:
+                logp = self._log_softmax(mu)          # mu holds the logits
 
             if self.use_ppo_clip:
-                new_lp = self._log_prob(actions, mu, var)
+                new_lp = (logp[np.arange(n), a_idx] if self.discrete
+                          else self._log_prob(actions, mu, var))
                 ratio = np.exp(np.clip(new_lp - old_lp, -20.0, 20.0))
                 kl = float(np.mean(old_lp - new_lp))
                 # Real clipped surrogate: grad L = ratio * A * dlog pi where the
@@ -1167,6 +1401,30 @@ class XGBoostTreeEngine:
             else:
                 eff = adv                                     # A2C
             eff2d = eff[:, None]
+
+            if self.discrete:
+                # d log pi(a|s) / d z = onehot(a) - pi(.|s); entropy bonus
+                # dH/dz_k = -pi_k (log pi_k + H).
+                p = np.exp(logp)
+                grad_z = eff2d * (onehot - p)
+                if self.ent_coef:
+                    ent = -(p * logp).sum(axis=1, keepdims=True)
+                    grad_z = grad_z - self.ent_coef * p * (logp + ent)
+                grad_z = np.clip(grad_z, -self.grad_clip, self.grad_clip)
+                g_z = np.stack([
+                    _scatter_leaf_update(
+                        actor_ids[d], grad_z[:, d], np.ones(n_est),
+                        n_est, L, self.leaf_update_norm,
+                    )
+                    for d in range(self.action_dim)
+                ])
+                u_z = self._adam_mu.step(g_z)
+                for d in range(self.action_dim):
+                    self.actor_leaf_means[d] += (
+                        (lr_scale * self.mu_step[d])
+                        * self.actor_tree_weights[d][:, None] * u_z[d]
+                    )
+                continue
 
             grad_mu = np.clip(
                 eff2d * (actions - mu) / var, -self.grad_clip, self.grad_clip
@@ -1260,6 +1518,13 @@ class XGBoostTreeEngine:
             ) if var_ret > 0 else 0.0,
         }
         mu, var = self._forward(actor_ids)
+        if self.discrete:
+            p = self._softmax(mu)
+            diag["policy/entropy"] = float(
+                -(p * np.log(np.maximum(p, 1e-12))).sum(axis=1).mean())
+            diag["policy/max_prob"] = float(p.max(axis=1).mean())
+            self.last_diagnostics.update(diag)
+            return diag
         for d in range(self.action_dim):
             diag[f"policy/std_dim{d}"] = float(np.sqrt(var[:, d]).mean())
             diag[f"policy/mu_dim{d}"] = float(mu[:, d].mean())
@@ -1321,6 +1586,7 @@ class Hybrid_XGB:
         verify_reconstruction: bool = True,
         actor_micro: bool = True,
         max_rebuilds: int | None = None,
+        categorical_features=None,
         **kwargs,
     ):
         self.env = env
@@ -1335,18 +1601,33 @@ class Hybrid_XGB:
         self.gamma = float(gamma)
         self.gae_lambda = float(gae_lambda)
 
-        if hasattr(env.action_space, "n"):
-            raise NotImplementedError(
-                "Hybrid_XGB models a diagonal Gaussian policy and supports "
-                "Box action spaces only."
-            )
-        self.action_dim = int(env.action_space.shape[0])
-        self.action_low = np.asarray(env.action_space.low, dtype=np.float64)
-        self.action_high = np.asarray(env.action_space.high, dtype=np.float64)
         self.obs_dim = tuple(env.observation_space.shape)
+        # Discrete(n): a softmax policy over n actions; one integer is stored
+        # per step, and the engine's n outputs are the logits.
+        self.discrete = hasattr(env.action_space, "n")
+        if self.discrete:
+            if getattr(env.action_space, "start", 0) not in (0, None):
+                raise NotImplementedError("Discrete spaces must start at 0.")
+            self.n_actions = int(env.action_space.n)
+            self.action_dim = 1
+            self.action_low = np.zeros(self.n_actions)
+            self.action_high = np.ones(self.n_actions)
+            engine_dim = self.n_actions
+        else:
+            self.action_dim = int(env.action_space.shape[0])
+            self.action_low = np.asarray(env.action_space.low, dtype=np.float64)
+            self.action_high = np.asarray(env.action_space.high, dtype=np.float64)
+            engine_dim = self.action_dim
+        # "all": every observation feature is a categorical code (MiniGrid).
+        if isinstance(categorical_features, str):
+            if categorical_features != "all":
+                raise ValueError(f"categorical_features={categorical_features!r}")
+            categorical_features = range(int(np.prod(self.obs_dim)))
+        if categorical_features is not None and not self.discrete:
+            shared_tree_structure = False
 
         self.engine = XGBoostTreeEngine(
-            self.action_dim, max_depth, n_estimators, ppo_lr, awr_beta,
+            engine_dim, max_depth, n_estimators, ppo_lr, awr_beta,
             self.action_low, self.action_high,
             use_ppo_clip=use_ppo_clip,
             obs_dependent_std=obs_dependent_std,
@@ -1368,6 +1649,8 @@ class Hybrid_XGB:
             shared_tree_structure=shared_tree_structure,
             verify_reconstruction=verify_reconstruction,
             actor_micro=actor_micro,
+            discrete=self.discrete,
+            categorical_features=categorical_features,
         )
 
         try:
@@ -1463,6 +1746,9 @@ class Hybrid_XGB:
                f"awr_target_ess={e.awr_target_ess} awr_update_freq={self.awr_update_freq} "
                f"awr_buffer_size={self.awr_buffer['max_size']} n_steps={self.n_steps} "
                f"n_envs={self.n_envs}")
+        if e.discrete:
+            cfg += (f" discrete_actions={e.action_dim} categorical_features="
+                    f"{len(e.categorical_features or [])}")
         if self.verbose:
             print("Starting TERL / XGBoost training loop...")
             print(f"  effective config: {cfg}")
@@ -1475,7 +1761,8 @@ class Hybrid_XGB:
             # ---- 1. collect ------------------------------------------------
             for _step in range(self.n_steps):
                 actions, raw_actions, log_probs = self.engine.pick_action(obs)
-                self._clipped_actions[_step] = actions
+                self._clipped_actions[_step] = np.reshape(
+                    actions, (self.n_envs, self.action_dim))
                 values = self.engine.predict_value(obs)
                 next_obs, rewards, dones, infos = self.env.step(actions)
                 next_obs = np.asarray(next_obs, dtype=np.float32)
@@ -1560,8 +1847,10 @@ class Hybrid_XGB:
                 self.engine.train_macro_awr(b_obs, b_act, b_adv, b_ret)
                 if mu_before is not None:
                     mu_after = self.engine.predict(probe, deterministic=True)
+                    # discrete: fraction of probe states whose greedy action changed
                     diag["train/macro_mu_delta"] = float(
-                        np.abs(mu_after - mu_before).mean()
+                        np.mean(mu_after != mu_before) if self.discrete
+                        else np.abs(mu_after - mu_before).mean()
                     )
                     self.engine.last_diagnostics.update(diag)
 
@@ -1584,7 +1873,7 @@ class Hybrid_XGB:
                     "trees/actor_count",
                     (self.engine.n_estimators
                      if self.engine.shared_tree_structure
-                     else self.engine.n_estimators * self.action_dim)
+                     else self.engine.n_estimators * self.engine.action_dim)
                     if self.engine.actor_models else 0,
                 )
                 self.logger.record(
@@ -1656,6 +1945,10 @@ class Hybrid_XGB:
             "shared_tree_structure": self.engine.shared_tree_structure,
             "log_std": getattr(self.engine, "log_std", None),
             "num_timesteps": self.num_timesteps,
+            "discrete": self.engine.discrete,
+            "class_cols": self.engine._class_cols,
+            "actor_base": self.engine._actor_base,
+            "categorical_features": self.engine.categorical_features,
         }
         with open(path, "wb") as fh:
             pickle.dump(blob, fh)
@@ -1684,6 +1977,15 @@ class Hybrid_XGB:
         if blob["log_std"] is not None:
             self.engine.log_std = blob["log_std"]
         self.num_timesteps = blob["num_timesteps"]
+        if blob.get("discrete", False) != self.engine.discrete:
+            raise ValueError("saved model and environment disagree on whether "
+                             "the action space is discrete")
+        if blob.get("discrete"):
+            self.engine._class_cols = blob["class_cols"]
+            self.engine._actor_base = blob["actor_base"]
+        if blob.get("categorical_features") != self.engine.categorical_features:
+            raise ValueError("saved model was trained with categorical_features="
+                             f"{blob.get('categorical_features')}")
         return self
 
 
