@@ -167,8 +167,8 @@ class EVCorridorEnv(gym.Env):
         cyclical_time: bool = False,
         min_charger_c_rate: float | None = 2.0,
         # --- weather -----------------------------------------------------------
-        weather_cache: str | None = "corridor_temps.npy",
-        weather_years: tuple[int, int] = (2018, 2026),
+        weather_cache: str | None = "auto",
+        weather_years: tuple[int, int] = (2018, 2025),
         weather_point: tuple[float, float, float] = (63.8258, 20.2630, 12.0),
         use_meteostat: bool = True,
         seed: int | None = None,
@@ -385,9 +385,29 @@ class EVCorridorEnv(gym.Env):
     # Weather
     # ==================================================================== #
 
+    def _weather_cache_path(self):
+        """Cache file; "auto" is a file next to this module, keyed by the years
+        and the point, so every working directory and compute node finds it."""
+        if self.weather_cache != "auto":
+            return self.weather_cache
+        y0, y1 = self.weather_years
+        lat, lon, _ = self.weather_point
+        return os.path.join(os.path.dirname(os.path.abspath(__file__)), "data",
+                            f"temps_{lat:.4f}_{lon:.4f}_{y0}_{y1}.npy")
+
     def _load_temperature_series(self):
-        """Load hourly ambient temperatures, with cache and synthetic fallback."""
+        """Load hourly ambient temperatures: cache, else Meteostat.
+
+        With use_meteostat=True a failure to get the records is an error, not a
+        silent switch to the synthetic model (which is what every run before
+        this check used: the meteostat 2.x API had dropped `Hourly`).
+        use_meteostat=False selects the synthetic seasonal model on purpose.
+        """
         self.historical_temps = None
+        self.weather_source = "synthetic"
+        if not self.use_meteostat:
+            return
+        self.weather_cache = self._weather_cache_path()
 
         if self.weather_cache and os.path.exists(self.weather_cache):
             try:
@@ -401,43 +421,56 @@ class EVCorridorEnv(gym.Env):
             self.historical_temps = self._fetch_meteostat()
             if self.historical_temps is not None and self.weather_cache:
                 try:
+                    os.makedirs(os.path.dirname(os.path.abspath(self.weather_cache)), exist_ok=True)
                     np.save(self.weather_cache, self.historical_temps)
                 except Exception as exc:  # pragma: no cover
                     warnings.warn(f"EVCorridorEnv: could not write cache ({exc}).")
 
         if self.historical_temps is None:
-            warnings.warn(
-                "EVCorridorEnv: using a synthetic seasonal temperature model."
-            )
+            raise RuntimeError(
+                "EVCorridorEnv: no temperature records (cache "
+                f"{self.weather_cache!r} missing and Meteostat unavailable). "
+                "Fetch them once on a machine with internet access by building "
+                "the env there, or pass use_meteostat=False for the synthetic "
+                "model.")
+        self.weather_source = "meteostat"
 
     def _fetch_meteostat(self):
+        """Hourly temperatures at the nearest station to `weather_point`, on a
+        complete UTC hourly grid from 1 Jan y0 to 31 Dec y1 (gaps interpolated),
+        so index i is hour i of the simulation clock."""
+        lat, lon, alt = self.weather_point
+        y0, y1 = self.weather_years
+        start, end = datetime(y0, 1, 1), datetime(y1, 12, 31, 23)
+        grid = pd.date_range(start, end, freq="h")
         try:
-            from meteostat import Point, Hourly
-
-            lat, lon, alt = self.weather_point
-            point = Point(lat, lon, alt)
-            y0, y1 = self.weather_years
-
-            temps = []
-            for year in range(y0, y1 + 1):
-                start = datetime(year, 1, 1)
-                end = datetime(year, 12, 31, 23, 59)
-                df = Hourly(point, start, end).fetch()
-                if df is not None and not df.empty and "temp" in df.columns:
-                    # Interpolate rather than drop, so the hourly index stays aligned
-                    # with wall-clock time.
-                    temps.append(
-                        df["temp"].interpolate(limit_direction="both").to_numpy()
-                    )
-            if temps:
-                series = np.concatenate(temps)
-                series = series[np.isfinite(series)]
-                if series.size:
-                    return series.astype(np.float64)
-            return None
+            import meteostat as ms
+            parts = []
+            for year in range(y0, y1 + 1):      # one year per request (2.x limit)
+                a, b = datetime(year, 1, 1), datetime(year, 12, 31, 23)
+                if hasattr(ms, "hourly"):                      # meteostat >= 2
+                    sid = ms.stations.nearby(ms.Point(lat, lon, alt), limit=1).index[0]
+                    parts.append(ms.hourly(sid, a, b).fetch())
+                else:                                          # meteostat 1.x
+                    parts.append(ms.Hourly(ms.Point(lat, lon, alt), a, b).fetch())
+            parts = [d for d in parts if d is not None and not d.empty]
+            df = pd.concat(parts) if parts else None
         except Exception as exc:
             warnings.warn(f"EVCorridorEnv: Meteostat unavailable ({exc}).")
             return None
+        if df is None or df.empty or "temp" not in df.columns:
+            return None
+        temp = df["temp"].astype("float64")
+        if isinstance(temp.index, pd.MultiIndex):
+            temp = temp.droplevel([n for n in temp.index.names if n != "time"])
+        temp.index = pd.DatetimeIndex(temp.index).tz_localize(None)
+        temp = temp[~temp.index.duplicated()].reindex(grid)
+        missing = float(temp.isna().mean())
+        if missing > 0.05:
+            warnings.warn(f"EVCorridorEnv: {missing:.1%} of hours missing in the "
+                          "temperature record; interpolated.")
+        series = temp.interpolate(limit_direction="both").to_numpy()
+        return series if np.isfinite(series).all() else None
 
     def _ambient_temp(self, hour: float) -> float:
         """Ambient temperature at absolute hour `hour` since the epoch start."""
