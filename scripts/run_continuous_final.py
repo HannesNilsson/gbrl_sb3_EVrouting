@@ -186,7 +186,8 @@ def main():
                       nu_rule=args.nu_rule, obs_dependent_std="true")
     n_envs = env_count_for(args.algo, int(p.pop("num_envs", n_envs)))
     # Constructor settings the searches leave at their default.
-    extra = {"exploration_factor"} if args.algo in TERL_ALGOS else set()
+    extra = ({"exploration_factor", "actor_micro", "max_rebuilds"}
+             if args.algo in TERL_ALGOS else set())
     unknown = set(args.override) - set(p) - extra
     if unknown:
         raise SystemExit(f"--override: not tuned settings: {sorted(unknown)}")

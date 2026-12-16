@@ -122,11 +122,15 @@ def mujoco_eval(model, env_name, stats, kind, value, raw_std):
 def run_mujoco(a):
     from cost_continuous import load
     from tune_continuous import obs_stats
-    root = ROOT / "final_cont_v1"
+    root = Path(a.root) if a.root else ROOT / "final_cont_v1"
     out = Path(a.out) / ("mujoco" + a.tag)
     out.mkdir(parents=True, exist_ok=True)
     raw_std = obs_stats(a.env)[1]
-    for f in sorted((root / "results").glob(f"final_{a.algo}_{a.env}_r1_seed*.json"))[:a.max_seeds]:
+    which = f"r1_{a.variant}" if a.variant else "r1"
+    files = sorted((root / "results").glob(f"final_{a.algo}_{a.env}_{which}_seed*.json"))
+    if not files:
+        raise SystemExit(f"no final_{a.algo}_{a.env}_{which}_seed*.json in {root}/results")
+    for f in files[:a.max_seeds]:
         d = json.loads(f.read_text())
         dst = out / f"{a.algo}_{a.env}_seed{d['seed']}.json"
         if dst.is_file():
@@ -136,6 +140,7 @@ def run_mujoco(a):
         res = {name: mujoco_eval(model, a.env, stats, kind, v, raw_std)
                for name, kind, v in (MUJOCO_NOISE if a.set == "noise" else MUJOCO)}
         dst.write_text(json.dumps(dict(algo=a.algo, env=a.env, seed=d["seed"], device=dev,
+                                       variant=a.variant, source=str(f),
                                        recorded_final=d["final_return"], returns=res)))
         print(f"{a.algo} {a.env} seed {d['seed']}: nominal {np.mean(res['nominal']):.0f}  "
               + "  ".join(f"{k} {np.mean(v):.0f}" for k, v in res.items() if k != "nominal")
@@ -166,7 +171,7 @@ def ev_hook(kind, value):
 def run_ev(a):
     from collect_ev_cost import rebuild_saved
     from ev_year_eval import evaluate_year_round
-    root = ROOT / "final_runs_v8"
+    root = Path(a.root) if a.root else ROOT / "final_runs_v8"
     out = Path(a.out) / ("ev" + a.tag)
     out.mkdir(parents=True, exist_ok=True)
     files = sorted((root / "final_results").glob(f"final_{a.algo}_seed*.json"))[:a.max_seeds]
@@ -240,6 +245,12 @@ def main():
     ap.add_argument("--set", choices=["shifts", "noise"], default="shifts",
                     help="noise: the extended sensor-noise test, written to "
                          "<out>/mujoco_noise and <out>/ev_noise")
+    ap.add_argument("--root", default=None,
+                    help="folder of the final runs (default final_cont_v1 for "
+                         "mujoco, final_runs_v8 for ev)")
+    ap.add_argument("--variant", default=None,
+                    help="mujoco: evaluate the runs of this run_continuous_final.py "
+                         "--variant; give it its own --out")
     a = ap.parse_args()
     a.tag = "_noise" if a.set == "noise" else ""
     {"mujoco": run_mujoco, "ev": run_ev, "summary": summary}[a.suite](a)

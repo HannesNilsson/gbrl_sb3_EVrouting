@@ -10,6 +10,8 @@
 # Robustness evaluation of the saved final models (scripts/robustness_eval.py).
 # Task 0 = HalfCheetah, 1 = Walker2d, 2 = ev_truck; the 8 agents run side by side.
 #   sbatch -a 0-2 scripts/sbatch_robustness.sh
+# Env vars: OUT (results folder), AGENTS (default all 8), EXTRA (more flags,
+# e.g. --set noise, or --root DIR --variant NAME for ablation runs).
 BASE=/nobackup/proj/disk/naiss2024-5-642/personal/hannesni/gbrl_sb3_EVrouting
 cd $BASE || exit 1
 source $BASE/activate_arm.sh
@@ -18,7 +20,7 @@ OUT=${OUT:-$BASE/robustness}
 mkdir -p $OUT/logs
 ID=${SLURM_ARRAY_TASK_ID:?submit as an array}
 pids=(); names=()
-for A in a2c_nn a2c_gbrl ppo_nn ppo_gbrl awr_nn awr_gbrl terl_ppo terl_a2c; do
+for A in ${AGENTS:-a2c_nn a2c_gbrl ppo_nn ppo_gbrl awr_nn awr_gbrl terl_ppo terl_a2c}; do
     case $ID in
         0) ARGS="mujoco --env HalfCheetah-v4"; N=${A}_HalfCheetah ;;
         1) ARGS="mujoco --env Walker2d-v4"; N=${A}_Walker2d ;;

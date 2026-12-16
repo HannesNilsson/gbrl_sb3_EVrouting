@@ -490,6 +490,7 @@ class XGBoostTreeEngine:
         inference_nthread: int = 1,
         small_batch_rows: int = 64,
         fast_inference: bool = True,
+        actor_micro: bool = True,
     ):
         self.action_dim = int(action_dim)
         self.n_estimators = int(n_estimators)
@@ -505,6 +506,11 @@ class XGBoostTreeEngine:
 
         self.use_ppo_clip = bool(use_ppo_clip)
         self.obs_dependent_std = bool(obs_dependent_std)
+        # Ablation switch: False freezes the actor's leaves between rebuilds
+        # (means and variances), leaving only the AWR rebuilds to change the
+        # policy.  The critic's leaf refits stay on, so AWR still gets fresh
+        # advantages.
+        self.actor_micro = bool(actor_micro)
         # A2C uses a single pass: without a trust region extra epochs just let
         # the policy diverge.  PPO needs >= 2 for the clip to ever bind, since
         # on epoch 1 the policy has not moved and ratio == 1 everywhere.
@@ -1141,7 +1147,7 @@ class XGBoostTreeEngine:
         mu_before, _ = self._forward(actor_ids)
 
         clip_frac, kl, epochs_run = 0.0, 0.0, 0
-        for _epoch in range(self.n_ppo_epochs):
+        for _epoch in range(self.n_ppo_epochs if self.actor_micro else 0):
             epochs_run += 1
             mu, var = self._forward(actor_ids)
 
@@ -1313,6 +1319,8 @@ class Hybrid_XGB:
         var_min: float = 1e-3,
         shared_tree_structure: bool = True,
         verify_reconstruction: bool = True,
+        actor_micro: bool = True,
+        max_rebuilds: int | None = None,
         **kwargs,
     ):
         self.env = env
@@ -1320,6 +1328,10 @@ class Hybrid_XGB:
         self.n_steps = int(n_steps)
         self.awr_update_freq = int(awr_update_freq)
         self.awr_min_samples = int(awr_min_samples)
+        # Ablation: stop rebuilding after this many AWR builds (1 = build the
+        # ensemble once, then only leaf refits).  None = rebuild throughout.
+        self.max_rebuilds = None if max_rebuilds is None else int(max_rebuilds)
+        self.n_rebuilds = 0
         self.gamma = float(gamma)
         self.gae_lambda = float(gae_lambda)
 
@@ -1355,6 +1367,7 @@ class Hybrid_XGB:
             target_kl=target_kl,
             shared_tree_structure=shared_tree_structure,
             verify_reconstruction=verify_reconstruction,
+            actor_micro=actor_micro,
         )
 
         try:
@@ -1525,8 +1538,11 @@ class Hybrid_XGB:
             if (
                 self._steps_since_awr >= self.awr_update_freq
                 and self.awr_buffer["size"] > self.awr_min_samples
+                and (self.max_rebuilds is None
+                     or self.n_rebuilds < self.max_rebuilds)
             ):
                 self._steps_since_awr = 0
+                self.n_rebuilds += 1
                 if self.verbose:
                     print(
                         f"[t={self.num_timesteps}] AWR macro-update "

@@ -246,6 +246,12 @@ def main():
     ap.add_argument("--best_dir", type=str, default=None,
                     help="where best_<algo>_ev_truck.json lives "
                          "(default: $GBRL_LOG_DIR, same as the search)")
+    ap.add_argument("--override", type=json.loads, default={},
+                    help="JSON dict of agent constructor keywords applied over "
+                         "the tuned ones (ablations); use its own --log_dir")
+    ap.add_argument("--env_override", type=json.loads, default={},
+                    help="JSON dict of EVCorridorEnv settings applied over the "
+                         "tuned env_kwargs (sensitivity runs); use its own --log_dir")
     args = ap.parse_args()
 
     best_dir = Path(args.best_dir or os.environ.get("GBRL_LOG_DIR", args.log_dir))
@@ -261,6 +267,9 @@ def main():
     env_kwargs = dict(best["env_kwargs"])
     tuned_persist = env_kwargs.get("persist_battery")
     env_kwargs["persist_battery"] = bool(args.persist_battery)
+    if args.env_override:
+        env_kwargs.update(args.env_override)
+        print(f"env override: {json.dumps(args.env_override)}")
     p = rebuild_params(args.algo, best["params"], n_envs)
     # The GBRL v2 search draws num_envs as a hyperparameter; it configures the
     # env, not the agent, so take it out of the agent's kwargs.
@@ -309,6 +318,14 @@ def main():
     kwargs = algo_kwargs_for(args.algo, p, args.seed, args.device,
                              args.verbose, cls=cls, total_steps=args.total_steps)
     kwargs = drop_unaccepted(kwargs, cls, args.algo)
+    if args.override:
+        import inspect
+        sig = inspect.signature(cls.__init__).parameters
+        bad = [k for k in args.override if k not in sig]
+        if bad:
+            raise SystemExit(f"--override: {args.algo} does not take {bad}")
+        kwargs.update(args.override)
+        print(f"override: {json.dumps(args.override)}")
     # Some agents edit policy_kwargs in place during construction (AWR_GBRL
     # adds a schedule and a device), so keep an untouched copy for rebuilding
     # the agent when the saved model is verified.
@@ -318,7 +335,8 @@ def main():
     meta = {"algo": args.algo, "seed": args.seed, "total_steps": args.total_steps,
             "num_envs": n_envs, "device": args.device, "env_kwargs": env_kwargs,
             "params": p, "tuned_from": str(best_path),
-            "tuned_trial": best.get("trial"), "tuned_value": best.get("value")}
+            "tuned_trial": best.get("trial"), "tuned_value": best.get("value"),
+            "override": args.override}
     run_dir = attach_final_logger(model, args.log_dir, args.algo, args.seed,
                                   args.verbose, meta)
 
@@ -441,7 +459,7 @@ def main():
         "num_envs": n_envs, "device": args.device,
         "tuned_trial": best.get("trial"), "tuned_value": best.get("value"),
         "tuned_profit_eur": best.get("profit_eur"),
-        "params": p, "env_kwargs": env_kwargs,
+        "params": p, "override": args.override, "env_kwargs": env_kwargs,
         "persist_battery": env_kwargs["persist_battery"],
         "tuned_persist_battery": tuned_persist,
         "run_dir": str(run_dir), "curve": str(curve_path),
