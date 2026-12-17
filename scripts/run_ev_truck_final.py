@@ -90,10 +90,15 @@ def load_best(path: Path, algo: str) -> dict:
     return blob
 
 
-def rebuild_params(algo: str, raw: dict, n_envs: int) -> dict:
-    """The parameter dict the tuning run actually used, derived values included."""
+def rebuild_params(algo: str, raw: dict, n_envs: int,
+                   discrete: bool = False) -> dict:
+    """The parameter dict the tuning run actually used, derived values included.
+
+    `discrete` must be the search space the JSON was TUNED in (its own
+    env_kwargs), not any --env_override: a continuous config run on the
+    discrete env still replays through the continuous space."""
     try:
-        return sample_params(FixedTrial(raw), algo, n_envs)
+        return sample_params(FixedTrial(raw), algo, n_envs, discrete=discrete)
     except Exception as exc:
         # The search space changed after this JSON was written (a key it now
         # draws is absent).  Fall back to the raw draws and say so loudly.
@@ -270,7 +275,8 @@ def main():
     if args.env_override:
         env_kwargs.update(args.env_override)
         print(f"env override: {json.dumps(args.env_override)}")
-    p = rebuild_params(args.algo, best["params"], n_envs)
+    p = rebuild_params(args.algo, best["params"], n_envs,
+                       discrete=bool(best["env_kwargs"].get("discrete_actions")))
     # The GBRL v2 search draws num_envs as a hyperparameter; it configures the
     # env, not the agent, so take it out of the agent's kwargs.
     n_envs = env_count_for(args.algo, int(p.pop("num_envs", n_envs)))

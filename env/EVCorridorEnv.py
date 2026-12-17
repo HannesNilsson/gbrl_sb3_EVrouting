@@ -1029,6 +1029,44 @@ class PowerScaleAction(gym.ActionWrapper):
         return (self.low + (self.high - self.low) * u ** self.power).astype(np.float32)
 
 
+class DiscreteChargeAction(gym.ActionWrapper):
+    """Discrete charging choices: drive on, or a C-rate class for a fixed duration.
+
+    Chargers are sold in power classes and stops are planned in blocks, so a
+    finite menu is closer to how a dispatcher decides than a continuous
+    (duration, C-rate) pair.  Action 0 drives on without stopping; action
+    1 + i * len(durations) + j charges at c_rates[i] for durations[j] hours.
+
+    The default blocks follow the EU rules the environment enforces: 0.25 h and
+    0.5 h are the two parts of a split break, 0.75 h a full break and 11 h the
+    daily rest.  1.5 h and 3 h are longer top-ups.  The MDP is unchanged apart
+    from the restricted action set: the environment receives
+    (T_charging, C_target) exactly as before.
+
+    The C-rate classes matter more than the blocks.  The GA-tuned charging rule
+    of scripts/ev_baselines.py, rounded up onto the menu, earns 496.1 EUR per
+    mission with continuous actions, 476.1 with rates (0.5, 1, 2), 486.9 with
+    the six rates below and 492.4 with rates in steps of 0.1; finer blocks
+    changed nothing.  Each extra action costs TERL n_estimators trees, hence
+    6 rates x 6 blocks + drive on = 37 actions.
+    """
+
+    DURATIONS = (0.25, 0.5, 0.75, 1.5, 3.0, 11.0)
+    C_RATES = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0)
+
+    def __init__(self, env, durations=DURATIONS, c_rates=C_RATES):
+        super().__init__(env)
+        high = env.action_space.high
+        self.table = np.array(
+            [[0.0, 0.0]] + [[min(d, high[0]), min(c, high[1])]
+                            for c in c_rates for d in durations],
+            dtype=np.float32)
+        self.action_space = spaces.Discrete(len(self.table))
+
+    def action(self, a):
+        return self.table[int(np.asarray(a).reshape(-1)[0])].copy()
+
+
 class ScaleReward(gym.RewardWrapper):
     """Divide rewards by a fixed constant.
 
@@ -1046,7 +1084,8 @@ class ScaleReward(gym.RewardWrapper):
         return float(r) / self.scale
 
 
-def make_nn_env(reward_scale=1000.0, action_power=(2.0, 1.0), **env_kwargs):
+def make_nn_env(reward_scale=1000.0, action_power=(2.0, 1.0),
+                discrete_actions=False, **env_kwargs):
     """EVCorridorEnv prepared for a learning agent.
 
     Applies, in order: observation rescaling, reward rescaling, and a power-law
@@ -1057,10 +1096,14 @@ def make_nn_env(reward_scale=1000.0, action_power=(2.0, 1.0), **env_kwargs):
     not be a fair comparison.
 
     Set action_power=(1.0, 1.0) to recover a plain linear rescaling.
+    discrete_actions=True replaces the action map with DiscreteChargeAction
+    (action_power is then unused).
     """
     env = EVCorridorEnv(**env_kwargs)
     env = ScaleObservation(env)
     env = ScaleReward(env, reward_scale)
+    if discrete_actions:
+        return DiscreteChargeAction(env)
     env = PowerScaleAction(env, power=action_power)
     return env
 
@@ -1073,8 +1116,12 @@ def verify_nn_env(env, n=2000, verbose=True):
     class and silently skips them.  Call this once before `learn()`.
     """
     problems = []
-    lo, hi = env.action_space.low, env.action_space.high
-    if not (np.allclose(lo, -1.0) and np.allclose(hi, 1.0)):
+    if isinstance(env.action_space, spaces.Discrete):
+        if not isinstance(env, DiscreteChargeAction):
+            problems.append(f"action_space is {env.action_space}, but the "
+                            "outer wrapper is not DiscreteChargeAction.")
+    elif not (np.allclose(env.action_space.low, -1.0)
+              and np.allclose(env.action_space.high, 1.0)):
         problems.append(
             f"action_space is {env.action_space}, expected Box(-1, 1). "
             "The action wrapper is missing."

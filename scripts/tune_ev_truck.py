@@ -247,7 +247,7 @@ def evaluate(model, env, n_episodes):
 # --------------------------------------------------------------------------- #
 
 def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
-                  nu_rule=None, obs_dependent_std=None):
+                  nu_rule=None, obs_dependent_std=None, discrete=False):
     """Search space per agent, anchored on the existing per-agent shell scripts.
 
     Shared reasoning for ev_truck:
@@ -257,10 +257,17 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
         exists to penalise.
       * Episodes are short, so rollouts do not need to be long; n_steps is kept
         modest to give the off-policy stages frequent updates.
+
+    With discrete=True (DiscreteChargeAction, a categorical policy) the
+    parameters that only shape a Gaussian policy are not searched at all:
+    log_std_init, GBRL's log_std_lr and fixed_std, and TERL's nu_rule,
+    obs_dependent_std, var_update, carry_variance and var_mode (TERL forces the
+    discrete path to a global, non-carried variance and never reads them).
+    Searching dimensions the agent ignores would only dilute TPE.
     """
     p = {}
     if algo in GBRL_ALGOS:
-        _gbrl_space(trial, algo, p, device)
+        _gbrl_space(trial, algo, p, device, discrete)
         return p
     p["gamma"] = trial.suggest_categorical("gamma", [0.99, 0.995, 0.999])
     p["gae_lambda"] = trial.suggest_categorical("gae_lambda", [0.9, 0.95, 0.98])
@@ -274,7 +281,8 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
         p["use_rms_prop"] = trial.suggest_categorical("use_rms_prop", [True, False])
         p["normalize_advantage"] = trial.suggest_categorical(
             "normalize_advantage", [True, False])
-        p["log_std_init"] = trial.suggest_float("log_std_init", -3.0, 0.0)
+        if not discrete:
+            p["log_std_init"] = trial.suggest_float("log_std_init", -3.0, 0.0)
         p["net_arch"] = trial.suggest_categorical("net_arch", ["small", "medium"])
 
     elif algo == "ppo_nn":
@@ -285,7 +293,8 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
         p["ent_coef"] = trial.suggest_float("ent_coef", 1e-8, 5e-2, log=True)
         p["vf_coef"] = trial.suggest_float("vf_coef", 0.2, 1.0)
         p["max_grad_norm"] = trial.suggest_categorical("max_grad_norm", [0.5, 1.0, 5.0])
-        p["log_std_init"] = trial.suggest_float("log_std_init", -3.0, 0.0)
+        if not discrete:
+            p["log_std_init"] = trial.suggest_float("log_std_init", -3.0, 0.0)
         p["net_arch"] = trial.suggest_categorical("net_arch", ["small", "medium"])
         p["batch_size"] = _batch_for(trial, p["n_steps"], num_envs,
                                      [32, 64, 128, 256])
@@ -333,7 +342,8 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
         # patched the Monte Carlo returns are overwritten by lambda-returns and
         # then accumulated on top of.  Every earlier awr_nn run used 'gae'.
         p["reward_mode"] = "gae"
-        p["log_std_init"] = trial.suggest_float("log_std_init", -3.0, 0.0)
+        if not discrete:
+            p["log_std_init"] = trial.suggest_float("log_std_init", -3.0, 0.0)
         p["normalize_advantage"] = trial.suggest_categorical(
             "normalize_advantage", [True, False])
 
@@ -383,7 +393,8 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
         # runs replay the same nu, exactly as with n_estimators.
         choices = (["sqrt", "inv"] if nu_rule == "search"
                    else [str(nu_rule or "sqrt")])
-        rule = trial.suggest_categorical("nu_rule", choices)
+        rule = ("sqrt" if discrete
+                else trial.suggest_categorical("nu_rule", choices))
         if rule == "inv":
             p["exploration_factor"] = 1.0 / p["n_estimators"]
         elif rule != "sqrt":
@@ -395,6 +406,8 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
         p["n_steps"] = trial.suggest_categorical("n_steps", [128, 256, 512])
         p["n_ppo_epochs"] = trial.suggest_categorical("n_ppo_epochs", [1, 2, 4])
         p["ent_coef"] = trial.suggest_float("ent_coef", 1e-8, 5e-2, log=True)
+        if discrete:
+            return p    # the remaining knobs shape the Gaussian only
         p["var_update"] = trial.suggest_categorical("var_update", ["log", "additive"])
         p["carry_variance"] = trial.suggest_categorical("carry_variance", [True, False])
         p["var_mode"] = trial.suggest_categorical("var_mode", ["residual", "uncertainty"])
@@ -469,7 +482,7 @@ def sample_params(trial, algo, num_envs, device="cpu", n_estimators=None,
 GBRL_NUM_ENVS = {"a2c_gbrl": [8, 16, 32], "ppo_gbrl": [8, 16]}
 
 
-def _gbrl_space(trial, algo, p, device="cpu"):
+def _gbrl_space(trial, algo, p, device="cpu", discrete=False):
     # GBRL's linear learning-rate scheduler is implemented for the CPU backend
     # only.  On CUDA it prints "Linear schedular has CPU support only", then
     # "No optimizers found", and the agent silently stops learning (A2C crashes
@@ -485,9 +498,10 @@ def _gbrl_space(trial, algo, p, device="cpu"):
     p["max_depth"] = trial.suggest_int("max_depth", 3, 5)
     p["grow_policy"] = trial.suggest_categorical("grow_policy",
                                                  ["greedy", "oblivious"])
-    p["log_std_init"] = trial.suggest_categorical("log_std_init",
-                                                  [-2.0, -1.5, -1.0, -0.5])
-    p["log_std_lr"] = trial.suggest_float("log_std_lr", 1e-4, 2e-3, log=True)
+    if not discrete:
+        p["log_std_init"] = trial.suggest_categorical("log_std_init",
+                                                      [-2.0, -1.5, -1.0, -0.5])
+        p["log_std_lr"] = trial.suggest_float("log_std_lr", 1e-4, 2e-3, log=True)
     p["max_value_grad_norm"] = trial.suggest_categorical(
         "max_value_grad_norm", [1.0, 10.0, None])
 
@@ -535,7 +549,7 @@ def _gbrl_space(trial, algo, p, device="cpu"):
             "shared_tree_struct", [True, False])
         p["min_data_in_leaf"] = trial.suggest_categorical("min_data_in_leaf",
                                                           [1, 10, 50, 200])
-        if trial.suggest_categorical("fixed_std", [True, False]):
+        if not discrete and trial.suggest_categorical("fixed_std", [True, False]):
             p["fixed_std"] = True
             p.pop("log_std_lr", None)   # no std optimiser to schedule
 
@@ -565,7 +579,7 @@ def _gbrl_space(trial, algo, p, device="cpu"):
             "shared_tree_struct", [True, False])
         p["min_data_in_leaf"] = trial.suggest_categorical("min_data_in_leaf",
                                                           [1, 10, 50, 200])
-        if trial.suggest_categorical("fixed_std", [True, False]):
+        if not discrete and trial.suggest_categorical("fixed_std", [True, False]):
             p["fixed_std"] = True
             p.pop("log_std_lr", None)
 
@@ -600,7 +614,7 @@ def _gbrl_space(trial, algo, p, device="cpu"):
             "max_policy_grad_norm", [10.0, 150.0, None])
         p["min_data_in_leaf"] = trial.suggest_categorical("min_data_in_leaf",
                                                           [1, 10, 50, 200])
-        if trial.suggest_categorical("fixed_std", [True, False]):
+        if not discrete and trial.suggest_categorical("fixed_std", [True, False]):
             p["fixed_std"] = True
             p.pop("log_std_lr", None)
 
@@ -837,7 +851,8 @@ def run_trial(trial, args, registry):
     p = sample_params(trial, args.algo, n_envs, args.device,
                       n_estimators=args.n_estimators,
                       nu_rule=args.nu_rule,
-                      obs_dependent_std=args.obs_dependent_std)
+                      obs_dependent_std=args.obs_dependent_std,
+                      discrete=args.discrete_actions)
     # GBRL v2 searches num_envs itself; it is an env setting, not a kwarg.
     n_envs = env_count_for(args.algo, int(p.pop("num_envs", n_envs)))
     scores, profits, comps = [], [], []
@@ -1140,6 +1155,10 @@ def main():
                     help="Failure penalty. The default of 10000 in the env is "
                          "5-15x larger than needed for failure to rank below "
                          "completion, and inflates the critic's target range.")
+    ap.add_argument("--discrete_actions", action="store_true",
+                    help="Search on the 37-action DiscreteChargeAction version "
+                         "of the env (categorical policies).  Recorded in the "
+                         "best file's env_kwargs, so the final runs replay it.")
     ap.add_argument("--persist_battery", action=argparse.BooleanOptionalAction,
                     default=True,
                     help="Carry battery degradation across missions (default on). "
@@ -1156,6 +1175,8 @@ def main():
                            roads_csv=args.roads_csv,
                            P_fail=args.p_fail,
                            persist_battery=args.persist_battery)
+    if args.discrete_actions:
+        args.env_kwargs["discrete_actions"] = True
 
     registry = _load_algos()
     if args.algo not in registry:
