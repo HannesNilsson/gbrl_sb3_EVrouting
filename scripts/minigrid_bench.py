@@ -1,12 +1,13 @@
-"""MiniGrid benchmark: TERL against the GBRL paper's NN-PPO and GBRL-PPO.
+"""MiniGrid benchmark: TERL against the GBRL paper's NN and GBRL agents (PPO, A2C, AWR).
 
     python scripts/minigrid_bench.py train --agent terl_ppo --env MiniGrid-DoorKey-5x5-v0 --seed 100
     python scripts/minigrid_bench.py tune  --agent terl_ppo --n_trials 40
     python scripts/minigrid_bench.py summary --out minigrid_final
 
 Agents and settings
-  ppo_nn, ppo_gbrl   the GBRL paper's own MiniGrid settings, taken verbatim
-                     from experiments/minigrid/{ppo_nn,ppo_gbrl}.sh and built
+  ppo_nn, ppo_gbrl, a2c_nn, a2c_gbrl, awr_nn, awr_gbrl:
+                     the GBRL paper's own MiniGrid settings, taken verbatim
+                     from experiments/minigrid/<agent>.sh and built
                      by config/args.py exactly as their train.py did; one
                      setting for every map, as in the paper.
   terl_ppo, terl_a2c TERL with discrete actions and XGBoost categorical
@@ -61,11 +62,13 @@ SPURIOUS_TESTS = {"target": "MiniGrid-SpuriousFetch-8x8-N3-v0",
 ENVS = SHORT_ENVS + LONG_ENVS + [SPURIOUS]
 TUNE_ENVS = ["MiniGrid-DoorKey-5x5-v0", "MiniGrid-Unlock-v0",
              "MiniGrid-GoToDoor-5x5-v0"]
-AGENTS = ["ppo_nn", "ppo_gbrl", "terl_ppo", "terl_a2c"]
+AGENTS = ["ppo_nn", "ppo_gbrl", "a2c_nn", "a2c_gbrl", "awr_nn", "awr_gbrl",
+          "terl_ppo", "terl_a2c"]
 EVAL_SEED, FINAL_SEED = 10_000, 20_000
 TERL_K = 200
 
-# experiments/minigrid/*.sh, verbatim apart from env name, steps and device.
+# experiments/minigrid/*.sh, verbatim apart from env name, steps, device and the
+# --wrapper flags (the env, with the paper's encodings, is built here).
 PAPER_FLAGS = {
     "ppo_gbrl": ("--batch_size=512 --ent_coef=0 --gae_lambda=0.95 --gamma=0.99 "
                  "--n_epochs=20 --clip_range=0.2 --n_steps=256 --num_envs=16 "
@@ -74,6 +77,21 @@ PAPER_FLAGS = {
     "ppo_nn": ("--batch_size=64 --clip_range=0.2 --ent_coef=0 --gae_lambda=0.95 "
                "--gamma=0.993 --learning_rate=0.00025 --max_grad_norm=0.5 "
                "--n_epochs=10 --n_steps=128 --num_envs=8"),
+    "a2c_nn": ("--ent_coef=0 --gae_lambda=0.95 --gamma=0.9921563496967956 "
+               "--learning_rate=0.002233691442139548 --max_grad_norm=1.4491447317579909 "
+               "--n_steps=64 --num_envs=16 --use_rms_prop=False"),
+    "a2c_gbrl": ("--ent_coef=0 --gae_lambda=0.95 --gamma=0.99 --n_steps=10 "
+                 "--normalize_advantage=True --num_envs=128 "
+                 "--policy_lr=0.3486493424586685 --split_score_func=Cosine "
+                 "--value_lr=0.0395011349027345"),
+    "awr_nn": ("--actor_learning_rate=0.00015029083431281033 --batch_size=1024 "
+               "--buffer_size=50000 --critic_learning_rate=0.004106228377542334 "
+               "--ent_coef=0 --gae_lambda=0.95 --gamma=0.99 --learning_starts=10000 "
+               "--max_grad_norm=0.9155864144712724 --n_steps=2000 --num_envs=1"),
+    "awr_gbrl": ("--batch_size=1024 --buffer_size=50000 --ent_coef=0 --gae_lambda=0.95 "
+                 "--gamma=0.99 --gradient_steps=25 --normalize_advantage=True "
+                 "--num_envs=1 --policy_lr=0.007555963614448095 --reward_mode=gae "
+                 "--train_freq=1500 --value_lr=0.005157528445232975"),
 }
 
 
@@ -121,19 +139,32 @@ def terl_kwargs(agent, p, seed):
     return q
 
 
+def paper_algo(agent):
+    """The class scripts/train.py uses for each paper agent."""
+    if agent == "ppo_gbrl":
+        from algos.ppo import PPO_GBRL
+        return PPO_GBRL
+    if agent == "a2c_gbrl":
+        from algos.a2c import A2C_GBRL
+        return A2C_GBRL
+    if agent == "awr_gbrl":
+        from algos.awr import AWR_GBRL
+        return AWR_GBRL
+    if agent == "awr_nn":
+        from algos.awr_nn import AWR
+        return AWR
+    from stable_baselines3 import A2C, PPO
+    return {"ppo_nn": PPO, "a2c_nn": A2C}[agent]
+
+
 def build(agent, env_id, seed, total_steps, terl_params=None, device="auto"):
     import torch
     if device == "auto":
-        device = "cuda" if (agent == "ppo_gbrl" and torch.cuda.is_available()) else "cpu"
+        device = "cuda" if (agent.endswith("_gbrl") and torch.cuda.is_available()) else "cpu"
     if agent in PAPER_FLAGS:
         kw, n_envs = paper_kwargs(agent, env_id, seed, device, total_steps)
         env = make_minigrid_vec_env(env_id, agent, n_envs, seed)
-        if agent == "ppo_gbrl":
-            from algos.ppo import PPO_GBRL
-            model = PPO_GBRL(env=env, _init_setup_model=True, **kw)
-        else:
-            from stable_baselines3 import PPO
-            model = PPO(env=env, **kw)
+        model = paper_algo(agent)(env=env, _init_setup_model=True, **kw)
         return model, kw, n_envs
     from algos.hybrid_xgb import Hybrid_XGB
     p = dict(terl_params or {})
