@@ -18,9 +18,7 @@
 
 BASE=/nobackup/proj/disk/naiss2024-5-642/personal/hannesni/gbrl_sb3_EVrouting
 cd $BASE || exit 1
-source $BASE/miniforge-aarch64/etc/profile.d/conda.sh
-conda activate $BASE/python_envs/terl-football || exit 1
-export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}
+source $BASE/scripts/football_local_env.sh
 export PYTHONWARNINGS=ignore OMP_NUM_THREADS=2 WANDB_MODE=offline
 
 AGENT=${AGENT:-terl_ppo}
