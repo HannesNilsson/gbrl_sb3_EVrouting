@@ -335,8 +335,9 @@ def main():
         jobs = [(e, g, s, a.out, a.n_obs, a.ev_dir, a.cont_dir)
                 for g in reversed(a.algos) for e in a.envs for s in a.seeds]
         bad = 0
-        with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn"),
-                                 max_tasks_per_child=4) as ex:
+        # no max_tasks_per_child: with it, Python 3.11's pool can hang for good
+        # once a worker is replaced
+        with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn")) as ex:
             futs = {ex.submit(extract_one, j): j for j in jobs}
             for f in as_completed(futs):
                 try:
