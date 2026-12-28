@@ -181,6 +181,8 @@ def extract_one(job):
     _load_algos()
     from collect_ev_cost import pin_threads, rebuild_saved
     dst = Path(out) / "arrays" / f"{env_name}_{algo}_seed{seed}.npz"
+    if dst.is_file():
+        return f"{env_name} {algo} {seed}: already extracted"
     if env_name == "ev_truck":
         from ev_models import probe_observations
         model, env, dev, kind, run = rebuild_saved(Path(ev_dir), algo, seed, None)
@@ -194,7 +196,7 @@ def extract_one(job):
         model, (mean, std), dev, kind = load(d, Path(cont_dir))
         obs = np.clip((raw_observations(env_name, n_obs) - mean) / std,
                       -OBS_CLIP, OBS_CLIP).astype(np.float32)
-        space = model.action_space
+        space = getattr(model, "action_space", None) or model.env.action_space
     pin_threads(model, kind, 1)
     a = (terl_arrays(model.engine) if kind == "terl" else
          gbrl_arrays(model) if kind == "gbrl" else mlp_arrays(model))
