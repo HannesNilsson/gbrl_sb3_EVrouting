@@ -10,6 +10,12 @@
  *   oblivious      0: each tree to its own depth
  *                  1: padded to the ensemble's depth, no data-dependent branch
  * TERL and GBRL's greedy ensembles go through the same binary-tree kernels.
+ *
+ * Discrete actions (n_scores > 0): the policy computes one score per action and
+ * the action is the first index of the largest score, as numpy's argmax.  TERL's
+ * discrete actor has one tree per action per round, each leaf holding a single
+ * value for that tree's action (tout[tree]); those trees use the scalar-leaf
+ * kernels below instead of padding every leaf to n_scores values.
  * +inf thresholds are stored as FLT_MAX because of -ffast-math.
  */
 #include <math.h>
@@ -35,6 +41,9 @@ typedef struct {
     const int32_t *cfeat;
     const float *values;                /* leaves x n_out, learning rate included */
     const float *bias, *lo, *hi;
+    /* discrete actions */
+    int32_t n_scores;                   /* 0: continuous output */
+    const int32_t *tout;                /* per tree: its action (scalar leaves) */
 } policy_t;
 
 /* exp-based tanh without branches, so that the compiler can vectorise it */
@@ -97,7 +106,7 @@ static inline void mlp(const policy_t *p, const float *x, float *out) {
         }
         w += (size_t)ni * no; b += no; in = o;
     }
-    memcpy(out, in, sizeof(float) * p->n_out);
+    memcpy(out, in, sizeof(float) * p->width[p->n_layers]);
 }
 
 #define ADD(leafno) do { const float *v_ = p->values + (size_t)(leafno) * D; \
@@ -134,6 +143,39 @@ void binary_fixed(const policy_t *p, const float *x, float *acc, const int D, co
     }
 }
 
+/* scalar leaves: tree t adds one value to output tout[t] */
+static inline __attribute__((always_inline))
+void binary_walk_s(const policy_t *p, const float *x, float *acc) {
+    const node_t *n = p->nodes;
+    for (int t = 0; t < p->n_trees; t++) {
+        int32_t j = p->root[t];
+        while (n[j].leaf < 0) j = n[j].left + (x[n[j].feat] >= n[j].thr);
+        acc[p->tout[t]] += p->values[n[j].leaf];
+    }
+}
+
+static inline __attribute__((always_inline))
+void binary_fixed_s(const policy_t *p, const float *x, float *acc, const int D, const int L) {
+    const node_t *n = p->nodes;
+    (void)D;
+    int t = 0;
+    for (; t + 8 <= p->n_trees; t += 8) {
+        int32_t j[8];
+        for (int k = 0; k < 8; k++) j[k] = p->root[t + k];
+        for (int l = 0; l < L; l++)
+            for (int k = 0; k < 8; k++) {
+                const node_t *q = n + j[k];
+                j[k] = q->left + (x[q->feat] >= q->thr);
+            }
+        for (int k = 0; k < 8; k++) acc[p->tout[t + k]] += p->values[n[j[k]].leaf];
+    }
+    for (; t < p->n_trees; t++) {
+        int32_t j = p->root[t];
+        for (int l = 0; l < L; l++) j = n[j].left + (x[n[j].feat] >= n[j].thr);
+        acc[p->tout[t]] += p->values[n[j].leaf];
+    }
+}
+
 static inline __attribute__((always_inline))
 void obl_var(const policy_t *p, const float *x, float *acc, const int D) {
     const int S = p->depth;
@@ -162,25 +204,47 @@ void obl_fixed(const policy_t *p, const float *x, float *acc, const int D, const
     case 5: F(p,x,acc,D,5); break; case 6: F(p,x,acc,D,6); break; \
     default: F(p,x,acc,D,p->depth); }
 #define TREES(D) do { \
-    if (p->kind == 1) { if (p->variant == 0) binary_walk(p,x,acc,D); else DEPTHS(binary_fixed,D) } \
+    if (p->tout) { if (p->variant == 0) binary_walk_s(p,x,acc); else DEPTHS(binary_fixed_s,D) } \
+    else if (p->kind == 1) { if (p->variant == 0) binary_walk(p,x,acc,D); else DEPTHS(binary_fixed,D) } \
     else              { if (p->variant == 0) obl_var(p,x,acc,D);     else DEPTHS(obl_fixed,D) } } while (0)
 
-__attribute__((noinline)) void act(const policy_t *p, const float *x, float *out) {
+/* the policy's raw outputs: actions (continuous) or action scores (discrete) */
+static inline void scores(const policy_t *p, const float *x, float *out) {
+    const int D = p->n_scores ? p->n_scores : p->n_out;
     if (p->kind == 0) mlp(p, x, out);
     else {
         float acc[64];
-        for (int d = 0; d < p->n_out; d++) acc[d] = p->bias[d];
-        if (p->n_out == 2) TREES(2);
-        else if (p->n_out == 6) TREES(6);
-        else TREES(p->n_out);
-        memcpy(out, acc, sizeof(float) * p->n_out);
+        for (int d = 0; d < D; d++) acc[d] = p->bias[d];
+        if (D == 2) TREES(2);
+        else if (D == 6) TREES(6);
+        else if (D == 37) TREES(37);
+        else TREES(D);
+        memcpy(out, acc, sizeof(float) * D);
     }
+}
+
+__attribute__((noinline)) void act(const policy_t *p, const float *x, float *out) {
+    if (p->n_scores) {
+        float s[64];
+        scores(p, x, s);
+        int best = 0;
+        for (int d = 1; d < p->n_scores; d++) if (s[d] > s[best]) best = d;
+        out[0] = (float)best;
+        return;
+    }
+    scores(p, x, out);
     for (int d = 0; d < p->n_out; d++)
         out[d] = out[d] < p->lo[d] ? p->lo[d] : (out[d] > p->hi[d] ? p->hi[d] : out[d]);
 }
 
 void act_all(const policy_t *p, const float *X, int n, float *out) {
     for (int i = 0; i < n; i++) act(p, X + (size_t)i * p->n_in, out + (size_t)i * p->n_out);
+}
+
+/* raw scores, for checking near ties of discrete policies */
+void scores_all(const policy_t *p, const float *X, int n, float *out) {
+    const int D = p->n_scores ? p->n_scores : p->n_out;
+    for (int i = 0; i < n; i++) scores(p, X + (size_t)i * p->n_in, out + (size_t)i * D);
 }
 
 /* ns per action in one pass over the observations, repeated `inner` times */

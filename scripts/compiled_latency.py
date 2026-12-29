@@ -12,6 +12,12 @@ one observation at a time on one thread, so what is left is the policy itself.
   time     check the C output against those actions, then time it (serial)
 
   python scripts/compiled_latency.py extract --out compiled_latency --workers 16
+
+ev_truck_discrete is the discrete-charging EV-truck (37 actions, final_runs_discrete):
+the C code computes every action's score and takes the first largest, as the
+libraries' deterministic predict does.  An action that differs from the library's
+counts as a mismatch unless the C code's two best scores are within
+TIE of each other (float32 here against float64 in TERL).
   python scripts/compiled_latency.py time    --out compiled_latency
 """
 import argparse
@@ -37,8 +43,9 @@ sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
 ALGOS = ["ppo_nn", "a2c_nn", "awr_nn", "ppo_gbrl", "a2c_gbrl", "awr_gbrl",
          "terl_ppo", "terl_a2c"]
-ENVS = ["ev_truck", "HalfCheetah-v4", "Walker2d-v4"]
+ENVS = ["ev_truck", "HalfCheetah-v4", "Walker2d-v4", "ev_truck_discrete"]
 FMAX = np.finfo(np.float32).max
+TIE = 1e-4          # discrete: score gap below which the two best count as tied
 
 
 # --------------------------------------------------------------- extraction
@@ -58,9 +65,9 @@ def mlp_arrays(model):
     assert len(acts) == 1 and acts <= {"ReLU", "Tanh"}, acts
     W = [m.weight.detach().cpu().numpy() for m in lin]
     b = [m.bias.detach().cpu().numpy() for m in lin]
-    if pol.squash_output:
+    if pol.squash_output and hasattr(pol.action_space, "low"):
         # SB3 then maps [-1, 1] onto the action range instead of clipping; that
-        # is linear, so it can be part of the last layer
+        # is linear, so it can be part of the last layer (Box actions only)
         lo, hi = pol.action_space.low, pol.action_space.high
         W[-1] = W[-1] * ((hi - lo) / 2)[:, None]
         b[-1] = b[-1] * (hi - lo) / 2 + (hi + lo) / 2
@@ -120,6 +127,36 @@ def terl_arrays(engine):
     return out
 
 
+def terl_discrete_arrays(engine):
+    """One booster with a tree per action per round; scalar leaves."""
+    assert engine.discrete and engine._ensure_flat()
+    flat = engine._flat_actor[0]
+    assert flat["is_cat"] is None, "categorical splits are not supported"
+    ch = flat["child"].reshape(-1, 2)
+
+    def build(j):
+        if ch[j, 0] == j:
+            return int(j)
+        return (int(flat["feat"][j]), float(np.float32(flat["thr"][j])),
+                build(ch[j, 0]), build(ch[j, 1]))
+
+    n_trees = len(flat["offsets"])
+    assert n_trees == engine._n_actor_trees()
+    action, rnd = np.full(n_trees, -1), np.full(n_trees, -1)
+    for c, cols in enumerate(engine._class_cols):       # booster tree of (c, r)
+        action[np.asarray(cols)], rnd[np.asarray(cols)] = c, np.arange(len(cols))
+    assert (action >= 0).all()
+    out, label = pack_binary([build(o) for o in flat["offsets"]])
+    label = np.array(label)
+    t, nid = label // flat["n_nodes"], label % flat["n_nodes"]
+    nid = np.minimum(nid, engine._n_leaf_slots - 1)      # as TERL's own lookup
+    lm = np.asarray(engine.actor_leaf_means)
+    out.update(values=lm[action[t], rnd[t], nid].astype(np.float32),
+               bias=np.asarray(engine._actor_base, np.float32),
+               tout=action.astype(np.int32))
+    return out
+
+
 def gbrl_arrays(model):
     from policy_size import _gbrl_handles
     h = [h for h in _gbrl_handles(model) if int(h.get_metadata().get("policy_dim", 0)) > 0]
@@ -174,7 +211,7 @@ def gbrl_arrays(model):
 
 
 def extract_one(job):
-    env_name, algo, seed, out, n_obs, ev_dir, cont_dir = job
+    env_name, algo, seed, out, n_obs, ev_dir, cont_dir, ev_discrete_dir = job
     warnings.filterwarnings("ignore")
     # before torch, which would otherwise bring in the login node's old libstdc++
     from tune_ev_truck import _load_algos
@@ -183,9 +220,10 @@ def extract_one(job):
     dst = Path(out) / "arrays" / f"{env_name}_{algo}_seed{seed}.npz"
     if dst.is_file():
         return f"{env_name} {algo} {seed}: already extracted"
-    if env_name == "ev_truck":
+    if env_name in ("ev_truck", "ev_truck_discrete"):
         from ev_models import probe_observations
-        model, env, dev, kind, run = rebuild_saved(Path(ev_dir), algo, seed, None)
+        src = ev_dir if env_name == "ev_truck" else ev_discrete_dir
+        model, env, dev, kind, run = rebuild_saved(Path(src), algo, seed, None)
         obs = probe_observations(dict(run["env_kwargs"]), n=n_obs)
         space = env.action_space
     else:
@@ -198,12 +236,19 @@ def extract_one(job):
                       -OBS_CLIP, OBS_CLIP).astype(np.float32)
         space = getattr(model, "action_space", None) or model.env.action_space
     pin_threads(model, kind, 1)
-    a = (terl_arrays(model.engine) if kind == "terl" else
-         gbrl_arrays(model) if kind == "gbrl" else mlp_arrays(model))
+    discrete = hasattr(space, "n")
+    a = ((terl_discrete_arrays(model.engine) if discrete else terl_arrays(model.engine))
+         if kind == "terl" else gbrl_arrays(model) if kind == "gbrl" else mlp_arrays(model))
     act = lambda o: np.asarray(model.predict(o[None, :], deterministic=True)[0]).reshape(-1)
     act(obs[0])
+    if discrete:
+        assert int(space.n) <= 64, space
+        a["n_scores"] = int(space.n)
+        low, high = np.zeros(1), np.array([space.n - 1.0])
+    else:
+        low, high = space.low, space.high
     # the environment clips whatever the policy itself leaves out of range
-    ref = np.clip(np.stack([act(o) for o in obs]), space.low, space.high)
+    ref = np.clip(np.stack([act(o) for o in obs]), low, high)
     few = obs[:200]
     with open(Path(out) / "timing.lock", "w") as fh:     # one timing at a time
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -214,8 +259,8 @@ def extract_one(job):
                 model.predict(o[None, :], deterministic=True)
             ms = min(ms, (time.perf_counter() - t0) / len(few) * 1e3)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(dst, obs=obs, ref=ref, lo=np.float32(space.low).reshape(-1),
-             hi=np.float32(space.high).reshape(-1), predict_ms=ms, device=dev, **a)
+    np.savez(dst, obs=obs, ref=ref, lo=np.float32(low).reshape(-1),
+             hi=np.float32(high).reshape(-1), predict_ms=ms, device=dev, **a)
     return f"{env_name} {algo} {seed}: {kind} on {dev}, predict {ms:.3f} ms"
 
 
@@ -226,7 +271,8 @@ class Policy(C.Structure):
                 + [(n, C.c_void_p) for n in ("width", "w", "b")]
                 + [(n, C.c_int32) for n in ("n_trees", "depth")]
                 + [(n, C.c_void_p) for n in ("root", "tdepth", "nodes", "cthr", "cfeat",
-                                             "values", "bias", "lo", "hi")])
+                                             "values", "bias", "lo", "hi")]
+                + [("n_scores", C.c_int32), ("tout", C.c_void_p)])
 
 
 def build_lib(out):
@@ -255,7 +301,9 @@ def make_policy(z, variant):
         return buf.ctypes.data + off
 
     p = Policy(kind=int(z["kind"]), variant=variant, n_in=z["obs"].shape[1],
-               n_out=z["ref"].shape[1])
+               n_out=z["ref"].shape[1], n_scores=int(z.get("n_scores", 0)))
+    if "tout" in z:
+        p.tout = ptr("tout", z["tout"], np.int32)
     for k in ("lo", "hi"):
         setattr(p, k, ptr(k, z[k], np.float32))
     if p.kind == 0:
@@ -287,11 +335,23 @@ def time_one(lib, path, target_s, passes):
     X, ref = np.ascontiguousarray(z["obs"], np.float32), z["ref"]
     fp = lambda a: a.ctypes.data_as(C.c_void_p)
     res, err, bytes_ = [], 0.0, 0
+    n_sc = int(z.get("n_scores", 0))
+    ties = 0
     for v in (0, 1):
         p, keep = make_policy(z, v)
         out = np.empty(ref.shape, np.float32)
         lib.act_all(C.byref(p), fp(X), len(X), fp(out))
-        err = max(err, float(np.abs(out - ref).max()))
+        if n_sc:
+            # share of actions that differ from the library's, near ties excepted
+            sc = np.empty((len(X), n_sc), np.float32)
+            lib.scores_all(C.byref(p), fp(X), len(X), fp(sc))
+            top = np.sort(sc, axis=1)
+            tied = (top[:, -1] - top[:, -2]) <= TIE * np.maximum(1.0, np.abs(top[:, -1]))
+            diff = out[:, 0] != ref[:, 0]
+            ties = max(ties, int((diff & tied).sum()))
+            err = max(err, float((diff & ~tied).mean()))
+        else:
+            err = max(err, float(np.abs(out - ref).max()))
         sink = C.c_float(0)
         one = lib.time_pass(C.byref(p), fp(X), len(X), 1, C.byref(sink))
         inner = max(1, int(target_s * 1e9 / passes / (one * len(X))))
@@ -299,7 +359,8 @@ def time_one(lib, path, target_s, passes):
         res.append((min(ts) / 1e3, float(np.median(ts)) / 1e3))
         bytes_ = sum(b.nbytes - 64 for k, b in keep.items() if k not in ("lo", "hi"))
     best = int(np.argmin([r[0] for r in res]))
-    inside = float(((ref > z["lo"]) & (ref < z["hi"])).mean())
+    inside = (float(len(np.unique(ref))) if n_sc         # discrete: actions seen
+              else float(((ref > z["lo"]) & (ref < z["hi"])).mean()))
     ops = (int((z["width"][:-1] * z["width"][1:]).sum()) if int(z["kind"]) == 0
            else len(z["root"]) * int(z["depth"]))
     return dict(us=res[best][0], us_median=res[best][1], variant=best,
@@ -308,7 +369,7 @@ def time_one(lib, path, target_s, passes):
                 kind=["mlp", "binary", "oblivious"][int(z["kind"])],
                 size=("x".join(map(str, z["width"])) if int(z["kind"]) == 0
                       else f"{len(z['root'])} trees"),
-                ops=ops, kib=bytes_ / 1024)
+                ops=ops, kib=bytes_ / 1024, tied_mismatches=ties)
 
 
 def main():
@@ -323,6 +384,7 @@ def main():
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--ev_dir", default="final_runs_v9")
     ap.add_argument("--cont_dir", default="final_cont_v1")
+    ap.add_argument("--ev_discrete_dir", default="final_runs_discrete")
     ap.add_argument("--target_s", type=float, default=0.1, help="timed seconds per variant")
     ap.add_argument("--passes", type=int, default=7)
     ap.add_argument("--tol", type=float, default=2e-3)
@@ -332,7 +394,7 @@ def main():
     if a.stage == "extract":
         from concurrent.futures import ProcessPoolExecutor, as_completed
         import multiprocessing as mp
-        jobs = [(e, g, s, a.out, a.n_obs, a.ev_dir, a.cont_dir)
+        jobs = [(e, g, s, a.out, a.n_obs, a.ev_dir, a.cont_dir, a.ev_discrete_dir)
                 for g in reversed(a.algos) for e in a.envs for s in a.seeds]
         bad = 0
         # no max_tasks_per_child: with it, Python 3.11's pool can hang for good
@@ -366,16 +428,21 @@ def main():
     by = defaultdict(list)
     for r in rows:
         by[r["env"], r["algo"]].append(r)
-    print(f"{'env':15}{'agent':11}{'n':>3}{'library us':>11}{'compiled us':>12}{'min-max':>16}"
+    print(f"{'env':18}{'agent':11}{'n':>3}{'library us':>11}{'compiled us':>12}{'min-max':>16}"
           f"{'KiB':>9}{'max err':>9}{'inside':>8}  model")
+    print("  (discrete: max err = share of actions unlike the library's, near ties "
+          "excepted; inside = distinct actions taken)")
     for (e, g), rs in by.items():
         us = np.array([r["us"] for r in rs])
-        print(f"{e:15}{LABEL.get(g, g):11}{len(rs):3}{np.mean([r['predict_ms'] for r in rs]) * 1e3:11.1f}"
+        print(f"{e:18}{LABEL.get(g, g):11}{len(rs):3}{np.mean([r['predict_ms'] for r in rs]) * 1e3:11.1f}"
               f"{us.mean():12.3f}{f'{us.min():.2f}-{us.max():.2f}':>16}{np.mean([r['kib'] for r in rs]):9.0f}"
               f"{max(r['max_err'] for r in rs):9.1e}{np.mean([r['share_unclipped'] for r in rs]):8.2f}"
               f"  {rs[0]['kind']} {rs[0]['size']}, variants {sorted({r['variant'] for r in rs})}"
-              + ("  [library on cuda]" if any(r["device"] == "cuda" for r in rs) else ""))
-    off = [r for r in rows if r["max_err"] > a.tol]
+              + ("  [library on cuda]" if any(r["device"] == "cuda" for r in rs) else "")
+              + (f"  [{sum(r['tied_mismatches'] for r in rs)} near-tie differences]"
+                 if any(r["tied_mismatches"] for r in rs) else ""))
+    # discrete: any action unlike the library's (near ties excepted) is a failure
+    off = [r for r in rows if r["max_err"] > (0.0 if r["env"].endswith("_discrete") else a.tol)]
     print(f"{len(rows) - len(off)} of {len(rows)} policies match model.predict within {a.tol}")
     for r in off:
         print("  MISMATCH", r["env"], r["algo"], r["seed"], r["max_err"])
